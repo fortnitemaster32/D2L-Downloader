@@ -1,11 +1,14 @@
 # D2L-Downloader
-Download all files &amp; grades from active courses 
-### Instructions
-- install dependencies 
-- set your url at the top of the file: D2L_HOME_URL = ""
-- run and login to window 
-- press enter in terminal
-``` python
-pip install playwright
+Sync files, module structure, and grades (CSV, Markdown, JSON, and PNG dashboard) from active D2L courses.
+
+### Setup
+```bash
+pip install playwright matplotlib
 playwright install chromium
 ```
+Set `D2L_HOME_URL = ""` at the top of `main.py` if needed.
+
+### Usage
+- Run `python main.py` (or pass `--mode both|grades|docs`, `--force`, `--headless`, `--no-prompt`)
+- Log in to the browser window if prompted
+- Press `ENTER` in the terminal

@@ -1,19 +1,109 @@
+import argparse
 import asyncio
+import csv
+import hashlib
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
 from playwright.async_api import APIRequestContext, async_playwright
 
-## pip install playwright
+try:
+    import matplotlib.pyplot as plt
+    HAS_MATPLOTLIB = True
+except ImportError:
+    HAS_MATPLOTLIB = False
+
+## pip install playwright matplotlib
 ## playwright install chromium
 
 D2L_HOME_URL = ""
 OUTPUT_DIR = Path("./d2l_downloads")
+GRADES_DIR = OUTPUT_DIR / "grades"
+GRADES_HISTORY_DIR = GRADES_DIR / "history"
+GRADES_COURSES_DIR = GRADES_DIR / "courses"
 PROFILE_DIR = Path("./d2l_profile")
 LE_API_VERSION = "1.67"
 LP_API_VERSION = "1.43"
+
+SYNC_MODES = {
+    "1": "both",
+    "both": "both",
+    "2": "grades",
+    "grades": "grades",
+    "3": "docs",
+    "docs": "docs",
+}
+
+CSV_FIELDNAMES = [
+    "org_unit_id",
+    "course_name",
+    "course_standing_pct",
+    "course_standing_delta_pct",
+    "course_weight_completed_pct",
+    "course_weight_remaining_pct",
+    "grade_object_id",
+    "category",
+    "category_weight_pct",
+    "item_name",
+    "item_weight_pct",
+    "points_earned",
+    "points_possible",
+    "percentage",
+    "delta_percentage",
+    "weighted_earned",
+    "weighted_possible",
+    "displayed_grade",
+    "comments",
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Sync D2L Brightspace grades (with CSV/MD/JSON/PNG dashboard) and course content."
+    )
+    parser.add_argument(
+        "-m",
+        "--mode",
+        choices=["both", "grades", "docs"],
+        default=None,
+        help="Sync scope: 'both' (default), 'grades' (grade sync + dashboard), or 'docs' (files & governance).",
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Force re-download of all course files even if unchanged.",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Launch Chromium in headless mode (requires valid session in PROFILE_DIR).",
+    )
+    parser.add_argument(
+        "--no-prompt",
+        action="store_true",
+        help="Do not prompt for sync mode or ENTER key if already authenticated.",
+    )
+    return parser.parse_args()
+
+
+def prompt_sync_mode(default_mode: str | None = None) -> str:
+    default_label = default_mode or "both"
+    print("\nSelect synchronization scope:")
+    print("  [1] both   - Sync grades (JSON, CSV, MD, PNG dashboard + history) and course content")
+    print("  [2] grades - Sync grades and generate CSV/MD/JSON/PNG dashboard only")
+    print("  [3] docs   - Sync course content hierarchy, files, and links only")
+
+    while True:
+        choice = input(f"Enter choice (1/2/3 or both/grades/docs) [{default_label}]: ").strip().lower()
+        if not choice:
+            return default_label
+        if choice in SYNC_MODES:
+            return SYNC_MODES[choice]
+        print("Invalid selection. Enter 1, 2, 3, or 'both', 'grades', 'docs'.")
 
 
 def sanitize_name(name: str) -> str:
@@ -36,20 +126,86 @@ def extract_filename(title: str, content_disposition: str) -> str:
     return safe_title
 
 
-def collect_file_topics(origin: str, org_unit_id: int, modules: list, results: list) -> None:
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_sync_state(state_path: Path) -> dict:
+    if not state_path.exists():
+        return {"files": {}}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    except Exception:
+        pass
+    return {"files": {}}
+
+
+def save_sync_state(state_path: Path, state: dict) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def collect_content_governance(
+    origin: str,
+    org_unit_id: int,
+    modules: list,
+    parent_parts: list[str],
+    file_topics: list[dict],
+    link_entries: list[dict],
+) -> None:
+    """Walk nested D2L modules to capture folder paths, downloadable files, and links/HTML pages."""
     for mod in modules or []:
+        mod_title = sanitize_name(mod.get("Title") or f"Module_{mod.get('ModuleId', 'Unknown')}")
+        current_parts = [*parent_parts, mod_title]
+        rel_path = Path(*current_parts)
+
         for topic in mod.get("Topics") or []:
-            if topic.get("TypeIdentifier") == "File" and topic.get("Url"):
-                topic_id = topic.get("TopicId")
+            topic_id = topic.get("TopicId")
+            title = topic.get("Title") or f"topic_{topic_id}"
+            type_id = topic.get("TypeIdentifier")
+            url = topic.get("Url") or ""
+            toc_last_modified = topic.get("LastModifiedDate") or topic.get("LastModified")
+
+            if type_id == "File" and url:
                 download_url = (
                     f"{origin}/d2l/le/content/{org_unit_id}/topics/files/download/{topic_id}/DirectFileTopicDownload"
                 )
-                results.append({
-                    "title": topic.get("Title") or f"topic_{topic_id}",
+                file_topics.append({
+                    "topic_id": topic_id,
+                    "title": title,
                     "url": download_url,
+                    "rel_dir": rel_path,
+                    "module_path": " / ".join(current_parts),
+                    "toc_last_modified": toc_last_modified,
                 })
+            else:
+                link_entries.append({
+                    "topic_id": topic_id,
+                    "title": title,
+                    "type": type_id or "Unknown",
+                    "url": url,
+                    "module_path": " / ".join(current_parts),
+                })
+
         if mod.get("Modules"):
-            collect_file_topics(origin, org_unit_id, mod["Modules"], results)
+            collect_content_governance(
+                origin,
+                org_unit_id,
+                mod["Modules"],
+                current_parts,
+                file_topics,
+                link_entries,
+            )
 
 
 async def fetch_json_safe(api: APIRequestContext, url: str) -> tuple[int, dict | list | None]:
@@ -65,7 +221,6 @@ async def fetch_json_safe(api: APIRequestContext, url: str) -> tuple[int, dict |
 async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, course_name: str) -> dict:
     base = f"{origin}/d2l/api/le/{LE_API_VERSION}/{org_id}/grades"
 
-    # Fetch grade values, grade definitions, categories, and final grade concurrently
     (
         (vals_status, vals_data),
         (objs_status, objs_data),
@@ -102,12 +257,21 @@ async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, 
         for val in vals_data:
             oid = val.get("GradeObjectIdentifier")
             if oid is not None:
-                # D2L returns GradeObjectIdentifier as a string in myGradeValues
                 values_by_id[int(oid)] = val
 
-    # Merge grade definitions and student values
+    items_per_category: dict[int, int] = {}
+    for oid in set(objects_by_id.keys()) | set(values_by_id.keys()):
+        cid = (objects_by_id.get(oid) or {}).get("CategoryId")
+        if cid is not None:
+            items_per_category[cid] = items_per_category.get(cid, 0) + 1
+
     all_ids = sorted(set(objects_by_id.keys()) | set(values_by_id.keys()))
     items = []
+    graded_earned = 0.0
+    graded_possible = 0.0
+    weighted_earned_sum = 0.0
+    weighted_possible_sum = 0.0
+    total_defined_weight = 0.0
 
     for oid in all_ids:
         obj = objects_by_id.get(oid, {})
@@ -120,11 +284,33 @@ async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, 
         points_den = val.get("PointsDenominator") or obj.get("MaxPoints")
         weighted_num = val.get("WeightedNumerator")
         weighted_den = val.get("WeightedDenominator")
-        item_weight = obj.get("Weight") if obj.get("Weight") is not None else weighted_den
+
+        raw_item_weight = obj.get("Weight")
+        if raw_item_weight is not None:
+            effective_weight = float(raw_item_weight)
+        elif weighted_den is not None:
+            effective_weight = float(weighted_den)
+        elif cat_info and cat_info.get("weight") is not None and cat_id in items_per_category:
+            effective_weight = round(float(cat_info["weight"]) / items_per_category[cat_id], 4)
+        else:
+            effective_weight = None
+
+        if effective_weight is not None:
+            total_defined_weight += effective_weight
 
         percentage = None
-        if points_num is not None and points_den:
-            percentage = round((points_num / points_den) * 100, 2)
+        is_graded = points_num is not None and points_den not in (None, 0)
+        if is_graded:
+            percentage = round((float(points_num) / float(points_den)) * 100, 2)
+            graded_earned += float(points_num)
+            graded_possible += float(points_den)
+
+        if weighted_num is not None and weighted_den not in (None, 0):
+            weighted_earned_sum += float(weighted_num)
+            weighted_possible_sum += float(weighted_den)
+        elif is_graded and effective_weight is not None:
+            weighted_earned_sum += (float(points_num) / float(points_den)) * effective_weight
+            weighted_possible_sum += effective_weight
 
         items.append({
             "grade_object_id": oid,
@@ -132,12 +318,17 @@ async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, 
             "type_id": obj.get("GradeType") or val.get("GradeObjectType"),
             "category": cat_info["name"] if cat_info else None,
             "category_weight": cat_info["weight"] if cat_info else None,
-            "item_weight": item_weight,
+            "item_weight": round(effective_weight, 2) if effective_weight is not None else None,
             "points_earned": points_num,
             "points_possible": points_den,
             "percentage": percentage,
-            "weighted_earned": weighted_num,
-            "weighted_possible": weighted_den,
+            "weighted_earned": round(weighted_num, 3) if weighted_num is not None else (
+                round((float(points_num) / float(points_den)) * effective_weight, 3)
+                if (is_graded and effective_weight is not None) else None
+            ),
+            "weighted_possible": round(weighted_den, 3) if weighted_den is not None else (
+                round(effective_weight, 3) if effective_weight is not None else None
+            ),
             "displayed_grade": val.get("DisplayedGrade"),
             "comments": (val.get("Comments") or {}).get("Text"),
         })
@@ -153,9 +344,29 @@ async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, 
             "percentage": round((f_num / f_den) * 100, 2) if (f_num is not None and f_den) else None,
         }
 
+    computed_standing_pct = None
+    if final_grade and final_grade.get("percentage") is not None:
+        computed_standing_pct = final_grade["percentage"]
+    elif weighted_possible_sum > 0:
+        computed_standing_pct = round((weighted_earned_sum / weighted_possible_sum) * 100, 2)
+    elif graded_possible > 0:
+        computed_standing_pct = round((graded_earned / graded_possible) * 100, 2)
+
+    weight_cap = round(total_defined_weight, 2) if total_defined_weight > 0 else 100.0
+    weight_completed = round(weighted_possible_sum, 2) if weighted_possible_sum > 0 else 0.0
+    weight_remaining = round(max(0.0, weight_cap - weight_completed), 2)
+    weighted_earned_total = round(weighted_earned_sum, 2) if weighted_possible_sum > 0 else None
+
     return {
         "org_unit_id": org_id,
         "course_name": course_name,
+        "standing_percentage": computed_standing_pct,
+        "weighted_points_earned": weighted_earned_total,
+        "weight_completed_pct": weight_completed,
+        "weight_remaining_pct": weight_remaining,
+        "total_defined_weight_pct": weight_cap,
+        "graded_points_earned": round(graded_earned, 2),
+        "graded_points_possible": round(graded_possible, 2),
         "api_statuses": {
             "values": vals_status,
             "objects": objs_status,
@@ -168,18 +379,311 @@ async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, 
     }
 
 
+def load_previous_snapshot() -> dict | None:
+    """Load the latest archived grades snapshot from grades/history for delta computation."""
+    if not GRADES_HISTORY_DIR.exists():
+        return None
+    snapshots = sorted(GRADES_HISTORY_DIR.glob("*.json"))
+    if not snapshots:
+        return None
+    try:
+        return json.loads(snapshots[-1].read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def enrich_grade_intelligence(current_courses: list[dict], prev_snapshot: dict | None) -> list[dict]:
+    """Attach score deltas against the prior snapshot and flag item-level changes."""
+    prev_by_org = {}
+    if isinstance(prev_snapshot, dict):
+        for c in prev_snapshot.get("courses") or []:
+            if c.get("org_unit_id") is not None:
+                prev_by_org[c["org_unit_id"]] = c
+
+    enriched = []
+    for course in current_courses:
+        org_id = course["org_unit_id"]
+        prev_course = prev_by_org.get(org_id)
+        prev_standing = prev_course.get("standing_percentage") if isinstance(prev_course, dict) else None
+        curr_standing = course.get("standing_percentage")
+
+        standing_delta = None
+        if curr_standing is not None and prev_standing is not None:
+            standing_delta = round(curr_standing - prev_standing, 2)
+
+        prev_items_by_id = {
+            it["grade_object_id"]: it
+            for it in ((prev_course or {}).get("items") or [])
+            if "grade_object_id" in it
+        }
+
+        changed_items = []
+        for item in course.get("items") or []:
+            p_item = prev_items_by_id.get(item["grade_object_id"])
+            item_delta_pct = None
+            if p_item and item.get("percentage") is not None and p_item.get("percentage") is not None:
+                diff = round(item["percentage"] - p_item["percentage"], 2)
+                if diff != 0:
+                    item_delta_pct = diff
+                    changed_items.append({
+                        "name": item["name"],
+                        "prev_pct": p_item["percentage"],
+                        "curr_pct": item["percentage"],
+                        "delta_pct": diff,
+                    })
+            elif p_item is None and item.get("points_earned") is not None:
+                changed_items.append({
+                    "name": item["name"],
+                    "prev_pct": None,
+                    "curr_pct": item.get("percentage"),
+                    "delta_pct": None,
+                })
+            item["delta_percentage"] = item_delta_pct
+
+        course["previous_standing_percentage"] = prev_standing
+        course["standing_delta"] = standing_delta
+        course["changed_items"] = changed_items
+        enriched.append(course)
+
+    return enriched
+
+
+def export_grades_csv(courses_grades: list[dict], out_path: Path) -> None:
+    """Export flattened grade records with course and item weights to a standard CSV file."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        writer.writeheader()
+
+        for course in courses_grades:
+            items = course.get("items") or []
+            if not items:
+                writer.writerow({
+                    "org_unit_id": course.get("org_unit_id"),
+                    "course_name": course.get("course_name"),
+                    "course_standing_pct": course.get("standing_percentage"),
+                    "course_standing_delta_pct": course.get("standing_delta"),
+                    "course_weight_completed_pct": course.get("weight_completed_pct"),
+                    "course_weight_remaining_pct": course.get("weight_remaining_pct"),
+                    "item_name": "(No grade items)",
+                })
+                continue
+
+            for item in items:
+                writer.writerow({
+                    "org_unit_id": course.get("org_unit_id"),
+                    "course_name": course.get("course_name"),
+                    "course_standing_pct": course.get("standing_percentage"),
+                    "course_standing_delta_pct": course.get("standing_delta"),
+                    "course_weight_completed_pct": course.get("weight_completed_pct"),
+                    "course_weight_remaining_pct": course.get("weight_remaining_pct"),
+                    "grade_object_id": item.get("grade_object_id"),
+                    "category": item.get("category"),
+                    "category_weight_pct": item.get("category_weight"),
+                    "item_name": item.get("name"),
+                    "item_weight_pct": item.get("item_weight"),
+                    "points_earned": item.get("points_earned"),
+                    "points_possible": item.get("points_possible"),
+                    "percentage": item.get("percentage"),
+                    "delta_percentage": item.get("delta_percentage"),
+                    "weighted_earned": item.get("weighted_earned"),
+                    "weighted_possible": item.get("weighted_possible"),
+                    "displayed_grade": item.get("displayed_grade"),
+                    "comments": item.get("comments"),
+                })
+
+
+def render_grades_dashboard_png(courses_grades: list[dict], generated_at: str, out_path: Path) -> bool:
+    """Render an executive grade intelligence PNG dashboard with standing, weight progress, and deltas."""
+    if not HAS_MATPLOTLIB:
+        print("[WARN] matplotlib is not installed; skipping dashboard.png generation.")
+        return False
+
+    plt.rcParams["font.sans-serif"] = "DejaVu Sans"
+    fig = plt.figure(figsize=(14, max(6.2, 1.15 * len(courses_grades) + 2.8)), dpi=150)
+    fig.patch.set_facecolor("#0F172A")
+
+    gs = fig.add_gridspec(
+        2,
+        2,
+        height_ratios=[3.2, 1.45],
+        width_ratios=[1.35, 1.0],
+        hspace=0.45,
+        wspace=0.16,
+        left=0.22,
+        right=0.96,
+        top=0.84,
+        bottom=0.09,
+    )
+    ax_bar = fig.add_subplot(gs[0, 0])
+    ax_wt = fig.add_subplot(gs[0, 1])
+    ax_tbl = fig.add_subplot(gs[1, :])
+
+    fig.suptitle("D2L Grade Intelligence Dashboard", fontsize=15, fontweight="bold", color="#F8FAFC", y=0.95)
+    fig.text(0.5, 0.905, f"Snapshot: {generated_at}", ha="center", fontsize=9.5, color="#94A3B8")
+
+    ordered = list(reversed(courses_grades))
+    labels = [c["course_name"][:32] for c in ordered]
+    y_pos = list(range(len(ordered)))
+
+    ax_bar.set_facecolor("#1E293B")
+    ax_bar.tick_params(colors="#E2E8F0", labelsize=9.5)
+    for spine in ("top", "right"):
+        ax_bar.spines[spine].set_visible(False)
+    for spine in ("bottom", "left"):
+        ax_bar.spines[spine].set_color("#475569")
+    ax_bar.set_xlim(0, 114)
+    ax_bar.set_xlabel("Standing (%)", color="#CBD5E1", fontsize=9.5)
+    ax_bar.set_title("Course Standing & Snapshot Delta", loc="left", color="#F8FAFC", fontsize=11, fontweight="bold", pad=10)
+    ax_bar.axvline(80, color="#64748B", linestyle="--", linewidth=1, alpha=0.75)
+
+    values = [c["standing_percentage"] if c.get("standing_percentage") is not None else 0.0 for c in ordered]
+    has_val = [c.get("standing_percentage") is not None for c in ordered]
+
+    colors = []
+    for pct, valid in zip(values, has_val):
+        if not valid:
+            colors.append("#475569")
+        elif pct >= 80:
+            colors.append("#10B981")
+        elif pct >= 70:
+            colors.append("#38BDF8")
+        elif pct >= 60:
+            colors.append("#F59E0B")
+        else:
+            colors.append("#EF4444")
+
+    bars = ax_bar.barh(y_pos, values, height=0.56, color=colors, edgecolor="none")
+    ax_bar.set_yticks(y_pos)
+    ax_bar.set_yticklabels(labels, color="#F1F5F9", fontsize=9.5)
+
+    for bar, course, valid in zip(bars, ordered, has_val):
+        pct = course.get("standing_percentage")
+        delta = course.get("standing_delta")
+        delta_str = f" ({delta:+.2f}%)" if delta is not None else ""
+        text_label = f"{pct:.2f}%{delta_str}" if valid else "N/A"
+        ax_bar.text(
+            min(bar.get_width() + 1.4, 112.0),
+            bar.get_y() + bar.get_height() / 2,
+            text_label,
+            va="center",
+            ha="left",
+            color="#F8FAFC",
+            fontsize=8.8,
+            fontweight="bold",
+        )
+
+    ax_wt.set_facecolor("#1E293B")
+    ax_wt.tick_params(colors="#E2E8F0", labelsize=9.5)
+    for spine in ("top", "right"):
+        ax_wt.spines[spine].set_visible(False)
+    for spine in ("bottom", "left"):
+        ax_wt.spines[spine].set_color("#475569")
+    ax_wt.set_xlim(0, 118)
+    ax_wt.set_xlabel("Course Weight (%)", color="#CBD5E1", fontsize=9.5)
+    ax_wt.set_title("Weight Progress (Earned / Lost / Remaining)", loc="left", color="#F8FAFC", fontsize=11, fontweight="bold", pad=10)
+    ax_wt.set_yticks(y_pos)
+    ax_wt.set_yticklabels([""] * len(ordered))
+
+    earned_w = []
+    lost_w = []
+    rem_w = []
+    for c in ordered:
+        w_comp = float(c.get("weight_completed_pct") or 0.0)
+        w_rem = float(c.get("weight_remaining_pct") or 0.0)
+        w_earn = float(c.get("weighted_points_earned") or 0.0)
+        w_lost = max(0.0, round(w_comp - w_earn, 2))
+        earned_w.append(w_earn)
+        lost_w.append(w_lost)
+        rem_w.append(w_rem)
+
+    ax_wt.barh(y_pos, earned_w, height=0.56, color="#10B981", label="Earned Weight")
+    ax_wt.barh(y_pos, lost_w, left=earned_w, height=0.56, color="#EF4444", alpha=0.85, label="Lost Weight")
+    left_rem = [e + l for e, l in zip(earned_w, lost_w)]
+    ax_wt.barh(y_pos, rem_w, left=left_rem, height=0.56, color="#334155", label="Remaining Weight")
+
+    for idx, c in enumerate(ordered):
+        w_comp = float(c.get("weight_completed_pct") or 0.0)
+        w_cap = float(c.get("total_defined_weight_pct") or 100.0)
+        total_bar = left_rem[idx] + rem_w[idx]
+        ax_wt.text(
+            min(total_bar + 1.5, 116.0),
+            y_pos[idx],
+            f"{w_comp:.1f}/{w_cap:.0f}%",
+            va="center",
+            ha="left",
+            color="#CBD5E1",
+            fontsize=8.5,
+            fontweight="bold",
+        )
+
+    ax_wt.legend(loc="lower right", frameon=True, facecolor="#0F172A", edgecolor="#334155", labelcolor="#E2E8F0", fontsize=8)
+
+    ax_tbl.set_facecolor("#0F172A")
+    ax_tbl.axis("off")
+
+    recent_rows = []
+    for c in courses_grades:
+        for ch in c.get("changed_items") or []:
+            d_txt = f"{ch['delta_pct']:+.2f}%" if ch.get("delta_pct") is not None else "New"
+            curr_txt = f"{ch['curr_pct']:.2f}%" if ch.get("curr_pct") is not None else "—"
+            recent_rows.append([c["course_name"][:28], ch["name"][:44], curr_txt, d_txt])
+
+    if not recent_rows:
+        recent_rows = [["—", "No score deltas detected vs. prior snapshot", "—", "—"]]
+
+    table = ax_tbl.table(
+        cellText=recent_rows[:6],
+        colLabels=["Course", "Updated Item", "Current %", "Delta"],
+        colWidths=[0.26, 0.46, 0.14, 0.14],
+        loc="center",
+        cellLoc="left",
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(8.5)
+    for (row_idx, _col_idx), cell in table.get_celld().items():
+        cell.set_edgecolor("#334155")
+        if row_idx == 0:
+            cell.set_facecolor("#1E293B")
+            cell.set_text_props(color="#93C5FD", fontweight="bold")
+        else:
+            cell.set_facecolor("#162032")
+            cell.set_text_props(color="#E2E8F0")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return True
+
+
 def render_grades_markdown(courses_grades: list[dict], generated_at: str) -> str:
     lines = [
-        "# D2L Course Grades Summary",
+        "# D2L Course Grades Intelligence Report",
         f"_Generated: {generated_at}_",
         "",
     ]
 
     for course in courses_grades:
         lines.append(f"## {course['course_name']} (`{course['org_unit_id']}`)")
-        final_g = course.get("final_grade")
-        if final_g and final_g.get("displayed_grade"):
-            lines.append(f"**Final Grade:** {final_g['displayed_grade']}")
+
+        standing = course.get("standing_percentage")
+        delta = course.get("standing_delta")
+        final_g = course.get("final_grade") or {}
+        w_comp = course.get("weight_completed_pct")
+        w_rem = course.get("weight_remaining_pct")
+        w_earned = course.get("weighted_points_earned")
+
+        meta_parts = []
+        if final_g.get("displayed_grade"):
+            meta_parts.append(f"**Displayed Final:** {final_g['displayed_grade']}")
+        if standing is not None:
+            d_str = f" ({delta:+.2f}% vs prior)" if delta is not None else ""
+            meta_parts.append(f"**Standing:** {standing:.2f}%{d_str}")
+        if w_comp is not None:
+            earned_str = f"{w_earned:.2f}% earned / " if w_earned is not None else ""
+            meta_parts.append(f"**Course Weight Progress:** {earned_str}{w_comp:.2f}% graded, {w_rem:.2f}% remaining")
+        if meta_parts:
+            lines.append(" | ".join(meta_parts))
         lines.append("")
 
         items = course.get("items") or []
@@ -188,8 +692,8 @@ def render_grades_markdown(courses_grades: list[dict], generated_at: str) -> str
             lines.append("")
             continue
 
-        lines.append("| Category | Grade Item | Score | % | Item Weight | Weighted Score | Displayed |")
-        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        lines.append("| Category | Grade Item | Score | % | Delta | Item Weight | Weighted Score | Displayed |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
 
         for item in items:
             cat = item["category"] or "—"
@@ -206,6 +710,8 @@ def render_grades_markdown(courses_grades: list[dict], generated_at: str) -> str
                 score = "—"
 
             pct = f"{item['percentage']}%" if item["percentage"] is not None else "—"
+            i_delta = item.get("delta_percentage")
+            delta_cell = f"{i_delta:+.2f}%" if i_delta is not None else "—"
             weight = f"{item['item_weight']}%" if item["item_weight"] is not None else "—"
 
             if item["weighted_earned"] is not None and item["weighted_possible"] is not None:
@@ -215,41 +721,204 @@ def render_grades_markdown(courses_grades: list[dict], generated_at: str) -> str
 
             disp = str(item["displayed_grade"] or "—").replace("|", "\\|")
 
-            lines.append(f"| {cat} | {name} | {score} | {pct} | {weight} | {w_score} | {disp} |")
+            lines.append(f"| {cat} | {name} | {score} | {pct} | {delta_cell} | {weight} | {w_score} | {disp} |")
 
         lines.append("")
 
     return "\n".join(lines)
 
 
+def write_course_governance_index(course_dir: Path, course_name: str, links: list[dict], downloaded_files: list[str]) -> None:
+    """Persist extracted links/pages and downloaded file paths for content governance."""
+    gov_dir = course_dir / "_governance"
+    gov_dir.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "course_name": course_name,
+        "downloaded_files": sorted(downloaded_files),
+        "links_and_pages": links,
+    }
+    (gov_dir / "content_manifest.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    md_lines = [
+        f"# Content Governance Manifest — {course_name}",
+        "",
+        f"## Downloaded Files ({len(downloaded_files)})",
+    ]
+    for f_rel in sorted(downloaded_files):
+        md_lines.append(f"- `{f_rel}`")
+
+    md_lines.append("")
+    md_lines.append(f"## Links, HTML Pages & Non-File Topics ({len(links)})")
+    for entry in links:
+        title = str(entry.get("title") or "Untitled").replace("|", "\\|")
+        mod_path = str(entry.get("module_path") or "—").replace("|", "\\|")
+        t_type = entry.get("type") or "—"
+        url = entry.get("url") or "—"
+        md_lines.append(f"- **[{mod_path}]** {title} (`{t_type}`): {url}")
+
+    (gov_dir / "content_manifest.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+
+async def sync_course_file_incremental(
+    api: APIRequestContext,
+    entry: dict,
+    course_dir: Path,
+    course_name: str,
+    file_state: dict,
+    force_download: bool,
+) -> tuple[str, str]:
+    """
+    Incrementally sync a single file topic.
+    Returns (status, rel_display) where status is one of: 'saved', 'updated', 'skipped', 'failed'.
+    """
+    state_key = f"{course_dir.name}::{entry.get('topic_id')}::{entry.get('title')}"
+    prev = file_state.get(state_key) or {}
+    toc_mod = entry.get("toc_last_modified")
+
+    # Quick pre-check using cached path + TOC LastModifiedDate before hitting download endpoint
+    cached_rel = prev.get("rel_path")
+    if not force_download and cached_rel and toc_mod and prev.get("toc_last_modified") == toc_mod:
+        candidate_path = course_dir / cached_rel
+        if candidate_path.exists() and candidate_path.stat().st_size > 0:
+            if not prev.get("sha256") or sha256_file(candidate_path) == prev.get("sha256"):
+                return "skipped", cached_rel
+
+    req_headers: dict[str, str] = {}
+    if not force_download and isinstance(prev, dict):
+        if prev.get("etag"):
+            req_headers["If-None-Match"] = prev["etag"]
+        elif prev.get("last_modified"):
+            req_headers["If-Modified-Since"] = prev["last_modified"]
+
+    file_resp = await api.get(entry["url"], headers=req_headers or None)
+
+    if file_resp.status == 304 and cached_rel:
+        candidate_path = course_dir / cached_rel
+        if candidate_path.exists() and candidate_path.stat().st_size > 0:
+            file_state[state_key] = {**prev, "toc_last_modified": toc_mod}
+            return "skipped", cached_rel
+
+    if not file_resp.ok:
+        print(f"  [WARN] Failed {entry['title']} (HTTP {file_resp.status})")
+        return "failed", ""
+
+    disposition = file_resp.headers.get("content-disposition", "")
+    filename = extract_filename(entry["title"], disposition)
+    target_dir = course_dir / entry["rel_dir"]
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / filename
+    rel_display = str(target_path.relative_to(course_dir))
+
+    resp_etag = file_resp.headers.get("etag")
+    resp_last_mod = file_resp.headers.get("last-modified")
+    resp_len = file_resp.headers.get("content-length")
+
+    # If file already exists and headers match previous download, verify hash/skip redundant write
+    if (
+        not force_download
+        and target_path.exists()
+        and target_path.stat().st_size > 0
+        and prev.get("rel_path") == rel_display
+        and (
+            (resp_etag and prev.get("etag") == resp_etag)
+            or (resp_last_mod and prev.get("last_modified") == resp_last_mod)
+            or (resp_len and str(target_path.stat().st_size) == str(resp_len) and prev.get("sha256"))
+        )
+    ):
+        file_state[state_key] = {
+            "rel_path": rel_display,
+            "etag": resp_etag or prev.get("etag"),
+            "last_modified": resp_last_mod or prev.get("last_modified"),
+            "toc_last_modified": toc_mod,
+            "sha256": prev.get("sha256") or sha256_file(target_path),
+        }
+        return "skipped", rel_display
+
+    body = await file_resp.body()
+    new_hash = sha256_bytes(body)
+    existed_before = target_path.exists() and target_path.stat().st_size > 0
+    old_hash = sha256_file(target_path) if existed_before else None
+
+    if not force_download and existed_before and old_hash == new_hash:
+        file_state[state_key] = {
+            "rel_path": rel_display,
+            "etag": resp_etag or prev.get("etag"),
+            "last_modified": resp_last_mod or prev.get("last_modified"),
+            "toc_last_modified": toc_mod,
+            "sha256": new_hash,
+        }
+        return "skipped", rel_display
+
+    target_path.write_bytes(body)
+    file_state[state_key] = {
+        "rel_path": rel_display,
+        "etag": resp_etag,
+        "last_modified": resp_last_mod,
+        "toc_last_modified": toc_mod,
+        "sha256": new_hash,
+    }
+
+    if existed_before:
+        print(f"  [UPDATED] {course_name}/{rel_display}")
+        return "updated", rel_display
+
+    print(f"  [SAVED] {course_name}/{rel_display}")
+    return "saved", rel_display
+
+
 async def main() -> None:
+    args = parse_args()
+
+    if args.mode:
+        sync_mode = args.mode if args.no_prompt or not sys.stdin.isatty() else prompt_sync_mode(args.mode)
+    else:
+        sync_mode = "both" if (args.no_prompt or not sys.stdin.isatty()) else prompt_sync_mode("both")
+
+    sync_grades = sync_mode in {"both", "grades"}
+    sync_docs = sync_mode in {"both", "docs"}
+
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    sync_state_path = OUTPUT_DIR / "_sync_state.json"
+    sync_state = load_sync_state(sync_state_path)
+    file_state = sync_state.setdefault("files", {})
+
+    if sync_grades:
+        GRADES_DIR.mkdir(parents=True, exist_ok=True)
+        GRADES_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+        GRADES_COURSES_DIR.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
             user_data_dir=str(PROFILE_DIR),
-            headless=False,
+            headless=args.headless,
         )
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(D2L_HOME_URL, wait_until="domcontentloaded")
 
-        print("Complete SSO/MFA login in the browser window if prompted, then press ENTER here...")
-        await asyncio.to_thread(input)
+        if not args.no_prompt and not args.headless:
+            print("Complete SSO/MFA login in the browser window if prompted, then press ENTER here...")
+            await asyncio.to_thread(input)
+        else:
+            await asyncio.sleep(2)
 
         origin = page.url.split("/d2l/")[0].rstrip("/")
+        if not origin or not origin.startswith("http"):
+            origin = D2L_HOME_URL.split("/d2l/")[0].rstrip("/")
         api = context.request
 
         enroll_resp = await api.get(
             f"{origin}/d2l/api/lp/{LP_API_VERSION}/enrollments/myenrollments/?orgUnitTypeId=3&isActive=true"
         )
         if not enroll_resp.ok:
-            raise RuntimeError(f"Enrollment lookup failed with status {enroll_resp.status}. Verify D2L_HOME_URL.")
+            raise RuntimeError(f"Enrollment lookup failed with status {enroll_resp.status}. Verify D2L_HOME_URL or login session.")
 
         courses = (await enroll_resp.json()).get("Items") or []
-        print(f"Discovered {len(courses)} active courses.")
+        print(f"Discovered {len(courses)} active courses (mode: {sync_mode}, force: {args.force}).")
 
         total_saved = 0
+        total_updated = 0
         total_skipped = 0
         all_grades = []
 
@@ -263,57 +932,97 @@ async def main() -> None:
             course_dir = OUTPUT_DIR / course_name
             course_dir.mkdir(parents=True, exist_ok=True)
 
-            # 1. Fetch and save course grades
-            course_grades = await fetch_course_grades(api, origin, org_id, course_name)
-            all_grades.append(course_grades)
-            (course_dir / "grades.json").write_text(json.dumps(course_grades, indent=2), encoding="utf-8")
-            print(f"[GRADES] {course_name}: {len(course_grades['items'])} items exported")
+            if sync_grades:
+                course_grades = await fetch_course_grades(api, origin, org_id, course_name)
+                all_grades.append(course_grades)
+                per_course_json = GRADES_COURSES_DIR / f"{org_id}_{course_name}.json"
+                per_course_csv = GRADES_COURSES_DIR / f"{org_id}_{course_name}.csv"
+                per_course_json.write_text(json.dumps(course_grades, indent=2), encoding="utf-8")
+                export_grades_csv([course_grades], per_course_csv)
+                print(f"[GRADES] {course_name}: {len(course_grades['items'])} items -> {per_course_json.name} & .csv")
 
-            # 2. Fetch and download course content files
-            toc_resp = await api.get(f"{origin}/d2l/api/le/{LE_API_VERSION}/{org_id}/content/toc")
-            if not toc_resp.ok:
-                print(f"[SKIP TOC] {course_name} (HTTP {toc_resp.status})")
-                continue
-
-            toc_json = await toc_resp.json()
-            topics = []
-            collect_file_topics(origin, org_id, toc_json.get("Modules") or [], topics)
-
-            for entry in topics:
-                file_resp = await api.get(entry["url"])
-                if not file_resp.ok:
-                    print(f"  [WARN] Failed {entry['title']} (HTTP {file_resp.status})")
+            if sync_docs:
+                toc_resp = await api.get(f"{origin}/d2l/api/le/{LE_API_VERSION}/{org_id}/content/toc")
+                if not toc_resp.ok:
+                    print(f"[SKIP TOC] {course_name} (HTTP {toc_resp.status})")
                     continue
 
-                disposition = file_resp.headers.get("content-disposition", "")
-                filename = extract_filename(entry["title"], disposition)
-                target_path = course_dir / filename
+                toc_json = await toc_resp.json()
+                file_topics: list[dict] = []
+                link_entries: list[dict] = []
+                collect_content_governance(
+                    origin,
+                    org_id,
+                    toc_json.get("Modules") or [],
+                    [],
+                    file_topics,
+                    link_entries,
+                )
 
-                if target_path.exists() and target_path.stat().st_size > 0:
-                    total_skipped += 1
-                    continue
+                downloaded_rel_paths: list[str] = []
+                for entry in file_topics:
+                    status, rel_display = await sync_course_file_incremental(
+                        api=api,
+                        entry=entry,
+                        course_dir=course_dir,
+                        course_name=course_name,
+                        file_state=file_state,
+                        force_download=args.force,
+                    )
+                    if rel_display:
+                        downloaded_rel_paths.append(rel_display)
+                    if status == "saved":
+                        total_saved += 1
+                    elif status == "updated":
+                        total_updated += 1
+                    elif status == "skipped":
+                        total_skipped += 1
 
-                body = await file_resp.body()
-                target_path.write_bytes(body)
-                total_saved += 1
-                print(f"  [SAVED] {course_name}/{filename}")
+                write_course_governance_index(course_dir, course_name, link_entries, downloaded_rel_paths)
 
-        # Write consolidated Markdown and JSON reports at the root output directory
-        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        master_json_path = OUTPUT_DIR / "all_grades.json"
-        master_md_path = OUTPUT_DIR / "all_grades.md"
+        save_sync_state(sync_state_path, sync_state)
 
-        master_json_path.write_text(
-            json.dumps({"generated_at": timestamp, "courses": all_grades}, indent=2),
-            encoding="utf-8",
-        )
-        master_md_path.write_text(
-            render_grades_markdown(all_grades, timestamp),
-            encoding="utf-8",
-        )
+        now_utc = datetime.now(timezone.utc)
+        timestamp_human = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+        timestamp_slug = now_utc.strftime("%Y%m%d_%H%M%S")
 
-        print(f"\nSync complete. Files Saved: {total_saved}, Skipped: {total_skipped}")
-        print(f"Grades exported to:\n  - {master_json_path}\n  - {master_md_path}")
+        print(f"\nSync complete ({sync_mode}).")
+
+        if sync_docs:
+            print(f"Content Files -> New: {total_saved}, Updated: {total_updated}, Unchanged/Skipped: {total_skipped}")
+
+        if sync_grades:
+            prev_snapshot = load_previous_snapshot()
+            enriched_grades = enrich_grade_intelligence(all_grades, prev_snapshot)
+
+            snapshot_payload = {
+                "generated_at": timestamp_human,
+                "courses": enriched_grades,
+            }
+
+            master_json_path = GRADES_DIR / "all_grades.json"
+            master_csv_path = GRADES_DIR / "all_grades.csv"
+            master_md_path = GRADES_DIR / "all_grades.md"
+            history_json_path = GRADES_HISTORY_DIR / f"{timestamp_slug}_grades.json"
+            dashboard_png_path = GRADES_DIR / "dashboard.png"
+
+            serialized = json.dumps(snapshot_payload, indent=2)
+            master_json_path.write_text(serialized, encoding="utf-8")
+            history_json_path.write_text(serialized, encoding="utf-8")
+            export_grades_csv(enriched_grades, master_csv_path)
+            master_md_path.write_text(
+                render_grades_markdown(enriched_grades, timestamp_human),
+                encoding="utf-8",
+            )
+            render_grades_dashboard_png(enriched_grades, timestamp_human, dashboard_png_path)
+
+            print("Grades vault outputs:")
+            print(f"  - {master_json_path}")
+            print(f"  - {master_csv_path}")
+            print(f"  - {master_md_path}")
+            print(f"  - {history_json_path}")
+            print(f"  - {dashboard_png_path}")
+
         await context.close()
 
 
