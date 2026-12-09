@@ -3,15 +3,22 @@ import asyncio
 import csv
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
+
 from playwright.async_api import APIRequestContext, async_playwright
 
 try:
+    import matplotlib
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
     HAS_MATPLOTLIB = True
 except ImportError:
     HAS_MATPLOTLIB = False
@@ -19,7 +26,11 @@ except ImportError:
 ## pip install playwright matplotlib
 ## playwright install chromium
 
+# Optional overrides (checked in order): --url, D2L_HOME_URL env var, ./d2l_settings.local.json,
+# then this constant. Keep the constant empty in git and point the local settings file at your LMS
+# (e.g. {"home_url": "https://lms.unb.ca/d2l/home"}) so personal URLs never get committed.
 D2L_HOME_URL = ""
+SETTINGS_PATH = Path("./d2l_settings.local.json")
 OUTPUT_DIR = Path("./d2l_downloads")
 GRADES_DIR = OUTPUT_DIR / "grades"
 GRADES_HISTORY_DIR = GRADES_DIR / "history"
@@ -37,24 +48,44 @@ SYNC_MODES = {
     "docs": "docs",
 }
 
+DEFAULT_TARGET_PCT = 80.0
+GRADE_FORMULA_VERSION = 2
+DASHBOARD_FORMATS = {"pdf", "png", "both"}
+
 CSV_FIELDNAMES = [
     "org_unit_id",
     "course_name",
     "course_standing_pct",
     "course_standing_delta_pct",
+    "course_d2l_final_pct",
+    "course_invalid",
+    "course_invalid_reason",
+    "course_defined_weight_raw_pct",
+    "course_weighting_mode",
     "course_weight_completed_pct",
     "course_weight_remaining_pct",
+    "course_projection_worst_pct",
+    "course_projection_expected_pct",
+    "course_projection_best_pct",
+    "course_target_pct",
+    "course_needed_for_target_pct",
     "grade_object_id",
     "category",
     "category_weight_pct",
+    "category_avg_pct",
     "item_name",
-    "item_weight_pct",
+    "item_weight",
+    "weight_unit",
     "points_earned",
     "points_possible",
     "percentage",
     "delta_percentage",
     "weighted_earned",
     "weighted_possible",
+    "counts_toward_final",
+    "is_bonus",
+    "planned",
+    "source",
     "displayed_grade",
     "comments",
 ]
@@ -62,7 +93,7 @@ CSV_FIELDNAMES = [
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync D2L Brightspace grades (with CSV/MD/JSON/PNG dashboard) and course content."
+        description="Sync D2L Brightspace grades (CSV/MD/JSON + PDF dashboard) and course content."
     )
     parser.add_argument(
         "-m",
@@ -87,14 +118,65 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Do not prompt for sync mode or ENTER key if already authenticated.",
     )
+    parser.add_argument(
+        "--url",
+        default=None,
+        help="D2L home URL (e.g. https://lms.unb.ca/d2l/home). Overrides settings/env.",
+    )
+    parser.add_argument(
+        "--dashboard-format",
+        choices=sorted(DASHBOARD_FORMATS),
+        default="pdf",
+        help="Dashboard output: 'pdf' (default, multi-page vector), 'png', or 'both'.",
+    )
+    parser.add_argument(
+        "--manual",
+        default=None,
+        help="Path to manual grade entries JSON (default: d2l_downloads/grades/manual_grades.json).",
+    )
+    parser.add_argument(
+        "--no-manual",
+        action="store_true",
+        help="Ignore manual grade entries even if the file exists.",
+    )
+    parser.add_argument(
+        "--target",
+        type=float,
+        default=DEFAULT_TARGET_PCT,
+        help=f"Default target grade %% used for 'what do I need' projections (default: {DEFAULT_TARGET_PCT:g}).",
+    )
     return parser.parse_args()
+
+
+def load_settings() -> dict:
+    if not SETTINGS_PATH.exists():
+        return {}
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"[WARN] Could not read {SETTINGS_PATH}: {exc}")
+        return {}
+
+
+def resolve_home_url(cli_url: str | None = None) -> str:
+    candidates = (
+        cli_url,
+        os.environ.get("D2L_HOME_URL"),
+        load_settings().get("home_url"),
+        D2L_HOME_URL,
+    )
+    for candidate in candidates:
+        if candidate and str(candidate).strip():
+            return str(candidate).strip()
+    return ""
 
 
 def prompt_sync_mode(default_mode: str | None = None) -> str:
     default_label = default_mode or "both"
     print("\nSelect synchronization scope:")
-    print("  [1] both   - Sync grades (JSON, CSV, MD, PNG dashboard + history) and course content")
-    print("  [2] grades - Sync grades and generate CSV/MD/JSON/PNG dashboard only")
+    print("  [1] both   - Sync grades (JSON, CSV, MD, PDF dashboard + history) and course content")
+    print("  [2] grades - Sync grades and generate CSV/MD/JSON/PDF dashboard only")
     print("  [3] docs   - Sync course content hierarchy, files, and links only")
 
     while True:
@@ -218,6 +300,765 @@ async def fetch_json_safe(api: APIRequestContext, url: str) -> tuple[int, dict |
         return resp.status, None
 
 
+# --------------------------------------------------------------------------------------
+# Grade calculation
+#
+# D2L semantics that this module follows:
+#   * /grades/categories/ returns category weights. Items inside a weighted category carry a
+#     weight that is RELATIVE WITHIN THAT CATEGORY, not a percentage of the course.
+#   * /grades/values/myGradeValues/ returns WeightedNumerator/WeightedDenominator, which are
+#     D2L's own contribution numbers. For a category value they are already category_pct x
+#     category_weight; for an uncategorised item they are pct x item_weight.
+#   * Category values are computed by D2L over ALL items in the category with ungraded items
+#     counted as zero, while ungraded uncategorised items are simply absent.
+# So the course total is: sum(category weighted numerators) + sum(uncategorised weighted
+# numerators), divided by the matching denominators. We reproduce that instead of guessing.
+# --------------------------------------------------------------------------------------
+GRADE_TYPE_NAMES = {
+    1: "Numeric",
+    2: "PassFail",
+    3: "SelectBox",
+    4: "Date",
+    5: "Text",
+    6: "Calculated",
+    7: "Formula",
+    8: "Category",
+    9: "Category",
+}
+NUMERIC_GRADE_TYPES = {1, 6, 7}
+WEIGHT_TOLERANCE = 0.5
+
+ROLLUP_NAME_RE = re.compile(
+    r"\b(sub ?total|total|overall|before final|final (grade|mark)|course (grade|mark)|term total|aggregate)\b",
+    re.IGNORECASE,
+)
+
+
+def as_float(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_grade_type(raw) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    key = str(raw).strip().lower().replace("_", "").replace(" ", "")
+    mapping = {
+        "numeric": 1,
+        "passfail": 2,
+        "selectbox": 3,
+        "date": 4,
+        "text": 5,
+        "calculated": 6,
+        "formula": 7,
+        "category": 9,
+    }
+    if key in mapping:
+        return mapping[key]
+    try:
+        return int(key)
+    except ValueError:
+        return None
+
+
+def grade_type_name(raw) -> str:
+    normalized = normalize_grade_type(raw)
+    return GRADE_TYPE_NAMES.get(normalized, str(raw) if raw is not None else "Unknown")
+
+
+def is_numeric_grade_type(raw) -> bool:
+    return normalize_grade_type(raw) in NUMERIC_GRADE_TYPES
+
+
+def letter_grade(pct: float | None) -> str:
+    """Approximate UNB 4.0 letter scale (display only, not an official conversion)."""
+    if pct is None:
+        return "—"
+    for threshold, letter in (
+        (90, "A+"),
+        (85, "A"),
+        (80, "A-"),
+        (77, "B+"),
+        (73, "B"),
+        (70, "B-"),
+        (65, "C+"),
+        (60, "C"),
+        (50, "D"),
+        (0, "F"),
+    ):
+        if pct >= threshold:
+            return letter
+    return "F"
+
+
+def refresh_item_percentage(item: dict) -> float | None:
+    """Recompute an item's percentage from points when available."""
+    earned = as_float(item.get("points_earned"))
+    possible = as_float(item.get("points_possible"))
+    pct = as_float(item.get("percentage"))
+    if earned is not None and possible not in (None, 0):
+        pct = round(earned / possible * 100.0, 2)
+    item["percentage"] = pct
+    item["graded"] = pct is not None
+    return pct
+
+
+def parse_grade_value(val: dict) -> dict:
+    earned = as_float(val.get("PointsNumerator"))
+    possible = as_float(val.get("PointsDenominator"))
+    return {
+        "points_earned": earned,
+        "points_possible": possible,
+        "percentage": round(earned / possible * 100.0, 4) if (earned is not None and possible) else None,
+        "weighted_numerator": as_float(val.get("WeightedNumerator")),
+        "weighted_denominator": as_float(val.get("WeightedDenominator")),
+        "displayed_grade": val.get("DisplayedGrade"),
+        "graded": earned is not None,
+        "comments": (val.get("Comments") or {}).get("Text"),
+    }
+
+
+def detect_weighting_mode(items: list[dict], categories: list[dict]) -> str:
+    if any((as_float(cat.get("weight")) or 0) > 0 for cat in categories):
+        return "weights"
+    for item in items:
+        if item.get("counts_toward_final", True) and (as_float(item.get("item_weight")) or 0) > 0:
+            return "weights"
+    return "points"
+
+
+def is_rollup_item(item: dict, other_weight_total: float) -> bool:
+    """
+    Detect an aggregate/formula item that duplicates other items' weight.
+
+    Example: CHEM 1046 has a Numeric item "Subtotal Before Final" with Weight 70 while the
+    weighted categories plus the midterm already total 70. Counting it would double the course.
+    """
+    if item.get("category_id") not in (None, 0, "0"):
+        return False
+    weight = as_float(item.get("item_weight")) or 0.0
+    if weight < 50 or not ROLLUP_NAME_RE.search(str(item.get("name") or "")):
+        return False
+    return abs(weight - other_weight_total) <= max(1.0, weight * 0.02)
+
+
+def assign_effective_weights(course: dict) -> None:
+    """Resolve each item's share of the course weight (or points) for display and totalling."""
+    items = course.get("items") or []
+    mode = course.get("weighting_mode") or "points"
+    categories = course.get("categories") or []
+    cat_by_id = {str(cat.get("id")): cat for cat in categories}
+    warnings: list[str] = []
+    course["weight_unit"] = "%" if mode == "weights" else "points"
+    course["weight_warnings"] = []
+
+    for item in items:
+        item["effective_weight"] = 0.0
+
+    counting = [it for it in items if it.get("counts_toward_final", True)]
+    if mode != "weights":
+        for item in counting:
+            item["effective_weight"] = as_float(item.get("points_possible")) or 0.0
+        return
+
+    def weighted_category(item: dict) -> dict | None:
+        cid = item.get("category_id")
+        if cid in (None, 0, "0"):
+            return None
+        cat = cat_by_id.get(str(cid))
+        if cat is None:
+            return None
+        if (as_float(cat.get("weight")) or 0) <= 0 or cat.get("exclude_from_final"):
+            return None
+        return cat
+
+    allocated: set[int] = set()
+    for cat in categories:
+        cat_weight = as_float(cat.get("weight")) or 0.0
+        if cat_weight <= 0 or cat.get("exclude_from_final"):
+            continue
+        group = [
+            it
+            for it in counting
+            if str(it.get("category_id")) == str(cat.get("id")) and not it.get("planned")
+        ]
+        if not group:
+            continue
+        raw_weights = []
+        for item in group:
+            raw = as_float(item.get("item_weight"))
+            if raw is None or raw <= 0:
+                raw = as_float(item.get("points_possible")) or 0.0
+            raw_weights.append((item, raw))
+            allocated.add(id(item))
+        total_raw = sum(raw for _, raw in raw_weights)
+        if total_raw <= 0:
+            for item, _ in raw_weights:
+                item["effective_weight"] = round(cat_weight / len(raw_weights), 6)
+            warnings.append(
+                f"Category '{cat.get('name')}' has no item weights or max points; split its "
+                f"{cat_weight:g}% evenly."
+            )
+        else:
+            for item, raw in raw_weights:
+                item["effective_weight"] = round(cat_weight * raw / total_raw, 6)
+
+    # Everything else (uncategorised items and all planned what-if items) uses its own weight.
+    for item in counting:
+        if id(item) in allocated:
+            continue
+        weight = as_float(item.get("item_weight"))
+        if weight is None or weight <= 0:
+            weight = as_float(item.get("weighted_denominator"))
+        if weight is None or weight <= 0:
+            weight = as_float(item.get("points_possible"))
+        item["effective_weight"] = round(weight or 0.0, 6)
+        if not item["effective_weight"]:
+            warnings.append(
+                f"Item '{item.get('name')}' has no weight; it cannot affect the weighted total. "
+                f"Give it a 'weight' in manual_grades.json or fix the D2L gradebook."
+            )
+
+    course["weight_warnings"] = list(dict.fromkeys(warnings))
+
+
+def summarize_categories_from_items(items: list[dict]) -> list[dict]:
+    """Category summary derived from items (used for points gradebooks)."""
+    groups: dict[str, dict] = {}
+    for item in items:
+        if not item.get("counts_toward_final", True) or item.get("is_bonus") or item.get("planned"):
+            continue
+        name = item.get("category") or "Uncategorized"
+        group = groups.setdefault(
+            name,
+            {
+                "category": name,
+                "category_weight": as_float(item.get("category_weight")),
+                "weight_defined": 0.0,
+                "weight_graded": 0.0,
+                "weight_earned": 0.0,
+                "item_count": 0,
+                "graded_count": 0,
+            },
+        )
+        item_cat_weight = as_float(item.get("category_weight"))
+        if item_cat_weight is not None:
+            if group["category_weight"] is None or item_cat_weight > group["category_weight"]:
+                group["category_weight"] = item_cat_weight
+        weight = as_float(item.get("effective_weight")) or 0.0
+        pct = as_float(item.get("percentage"))
+        group["item_count"] += 1
+        group["weight_defined"] += weight
+        if pct is not None:
+            group["graded_count"] += 1
+            group["weight_graded"] += weight
+            group["weight_earned"] += (pct / 100.0) * weight
+
+    summary = []
+    for group in groups.values():
+        pct = round(group["weight_earned"] / group["weight_graded"] * 100.0, 2) if group["weight_graded"] > 0 else None
+        summary.append({
+            **group,
+            "percentage": pct,
+            "weight_defined": round(group["weight_defined"], 2),
+            "weight_graded": round(group["weight_graded"], 2),
+            "weight_earned": round(group["weight_earned"], 2),
+            "source": "items",
+        })
+    summary.sort(key=lambda g: (-(g["weight_defined"] or 0.0), g["category"] or ""))
+    return summary
+
+
+def compute_course_totals(course: dict) -> None:
+    """Recompute standing, weight progress and projections from D2L's weighted values."""
+    items = course.get("items") or []
+    mode = course.get("weighting_mode") or "points"
+    unit = course.get("weight_unit") or ("%" if mode == "weights" else "points")
+    warnings = list(course.get("weight_warnings") or [])
+    categories = course.get("categories") or []
+    cat_by_id = {str(cat.get("id")): cat for cat in categories}
+    counting = [it for it in items if it.get("counts_toward_final", True)]
+
+    for item in items:
+        pct = refresh_item_percentage(item)
+        weight = as_float(item.get("effective_weight")) or 0.0
+        item["weighted_possible"] = round(weight, 3) if weight else None
+        item["weighted_earned"] = (
+            round((pct / 100.0) * weight, 3)
+            if pct is not None and weight
+            else (0.0 if pct is not None else None)
+        )
+
+    course["invalid"] = False
+    course["invalid_reason"] = None
+    course["weight_unit"] = unit
+
+    def weighted_category(item: dict) -> dict | None:
+        cid = item.get("category_id")
+        if cid in (None, 0, "0"):
+            return None
+        cat = cat_by_id.get(str(cid))
+        if cat is None or (as_float(cat.get("weight")) or 0) <= 0 or cat.get("exclude_from_final"):
+            return None
+        return cat
+
+    # ---------------------------------------------------------------- points gradebook
+    if mode != "weights":
+        defined = graded_weight = earned_weight = bonus_earned = 0.0
+        graded_count = counted_items = 0
+        for item in counting:
+            weight = as_float(item.get("effective_weight")) or 0.0
+            pct = as_float(item.get("percentage"))
+            counted_items += 1
+            if item.get("is_bonus"):
+                if pct is not None:
+                    bonus_earned += (pct / 100.0) * weight
+                continue
+            defined += weight
+            if pct is not None:
+                graded_weight += weight
+                earned_weight += (pct / 100.0) * weight
+                graded_count += 1
+
+        total_earned = earned_weight + bonus_earned
+        standing = round(total_earned / graded_weight * 100.0, 2) if graded_weight > 0 else None
+        remaining = round(max(0.0, defined - graded_weight), 2)
+        worst = round(total_earned / defined * 100.0, 2) if defined > 0 and graded_weight > 0 else standing
+        best = round((total_earned + max(0.0, defined - graded_weight)) / defined * 100.0, 2) if defined > 0 else None
+        planned = [it for it in counting if it.get("planned")]
+        planned_weight = sum(as_float(it.get("effective_weight")) or 0.0 for it in planned)
+        planned_earned = sum(
+            (as_float(it.get("percentage")) or 0.0) / 100.0 * (as_float(it.get("effective_weight")) or 0.0)
+            for it in planned
+            if as_float(it.get("percentage")) is not None
+        )
+        neutral = (standing or 0.0) / 100.0
+        expected = None
+        if defined > 0:
+            expected = round(
+                (total_earned + planned_earned + neutral * max(0.0, defined - graded_weight - planned_weight))
+                / defined * 100.0,
+                2,
+            )
+        target = as_float(course.get("target_percentage"))
+        needed = None
+        if target is not None and defined > graded_weight:
+            needed = round(
+                ((target / 100.0) * defined - total_earned) / (defined - graded_weight) * 100.0, 2
+            )
+
+        course.update({
+            "standing_percentage": standing,
+            "letter_grade": letter_grade(standing),
+            "weighted_points_earned": round(total_earned, 2) if graded_weight > 0 else None,
+            "bonus_points_earned": round(bonus_earned, 3),
+            "weight_completed_pct": round(graded_weight, 2),
+            "weight_remaining_pct": remaining,
+            "total_defined_weight_pct": round(defined, 2),
+            "graded_item_count": graded_count,
+            "item_count": counted_items,
+            "projection": {
+                "worst_case_pct": worst,
+                "expected_pct": expected,
+                "best_case_pct": best,
+                "target_pct": target,
+                "needed_for_target_pct": needed,
+                "remaining_weight": remaining,
+                "planned_weight": round(planned_weight, 2),
+            },
+            "category_summary": summarize_categories_from_items(items),
+        })
+        course["warnings"] = list(dict.fromkeys(warnings))
+        return
+
+    # ------------------------------------------------------------- weighted gradebook
+    uncategorized = [it for it in counting if weighted_category(it) is None]
+    defined_weight_raw = sum(
+        as_float(cat.get("weight")) or 0.0
+        for cat in categories
+        if (as_float(cat.get("weight")) or 0) > 0 and not cat.get("exclude_from_final")
+    )
+    defined_weight_raw += sum(
+        as_float(it.get("effective_weight")) or 0.0
+        for it in uncategorized
+        if not it.get("is_bonus") and not it.get("planned")
+    )
+
+    rollups = set()
+    for item in uncategorized:
+        if item.get("planned"):
+            continue
+        other_weight = defined_weight_raw - (as_float(item.get("effective_weight")) or 0.0)
+        if is_rollup_item(item, other_weight):
+            rollups.add(item.get("grade_object_id"))
+            item["excluded_rollup"] = True
+            item["effective_weight"] = 0.0
+            item["weighted_earned"] = None
+            item["weighted_possible"] = None
+            warnings.append(
+                f"Ignored aggregate grade item '{item.get('name')}' — its weight duplicates the other "
+                f"items/categories (likely a 'subtotal' or formula item)."
+            )
+
+    units: list[dict] = []
+    category_summary: list[dict] = []
+    excluded_ungraded_weight = 0.0
+    excluded_ungraded_count = 0
+    for cat in categories:
+        cat_weight = as_float(cat.get("weight")) or 0.0
+        if cat_weight <= 0 or cat.get("exclude_from_final"):
+            continue
+        group = [
+            it
+            for it in counting
+            if str(it.get("category_id")) == str(cat.get("id")) and not it.get("planned")
+        ]
+        if not group:
+            continue
+        if cat.get("drop_lowest") or cat.get("drop_highest"):
+            warnings.append(
+                f"Category '{cat.get('name')}' has drop rules that the API does not expose; computed from "
+                f"the visible items without dropping any."
+            )
+
+        # Only graded items contribute. Ungraded items (including D2L's implicit zeros) are
+        # treated as remaining work, unless the user explicitly entered a 0 for them.
+        earned = 0.0
+        possible = 0.0
+        graded_items = 0
+        for item in group:
+            eff = as_float(item.get("effective_weight")) or 0.0
+            pct = as_float(item.get("percentage"))
+            if pct is None:
+                if not item.get("is_bonus"):
+                    excluded_ungraded_weight += eff
+                excluded_ungraded_count += 1
+                continue
+            graded_items += 1
+            earned += (pct / 100.0) * eff
+            if not item.get("is_bonus"):
+                possible += eff
+
+        pct = round(earned / possible * 100.0, 2) if possible > 0 else None
+        if possible > 0:
+            units.append({
+                "kind": "category",
+                "name": cat.get("name"),
+                "category": cat,
+                "weight": cat_weight,
+                "possible": possible,
+                "earned": earned,
+                "graded": True,
+                "percentage": pct,
+                "bonus": False,
+            })
+        else:
+            units.append({
+                "kind": "category",
+                "name": cat.get("name"),
+                "category": cat,
+                "weight": cat_weight,
+                "possible": 0.0,
+                "earned": 0.0,
+                "graded": False,
+                "percentage": None,
+                "bonus": False,
+            })
+        category_summary.append({
+            "category": cat.get("name"),
+            "category_weight": cat_weight,
+            "weight_defined": round(cat_weight, 2),
+            "weight_graded": round(possible, 2),
+            "weight_earned": round(earned, 2),
+            "percentage": pct,
+            "item_count": len(group),
+            "graded_count": graded_items,
+            "source": "items",
+        })
+
+    bonus_earned = 0.0
+    uncat_defined = uncat_graded = uncat_earned = 0.0
+    uncat_items = 0
+    uncat_graded_items = 0
+    for item in uncategorized:
+        if item.get("grade_object_id") in rollups or item.get("planned"):
+            continue
+        eff = as_float(item.get("effective_weight")) or 0.0
+        pct = as_float(item.get("percentage"))
+        if item.get("is_bonus"):
+            if pct is not None and eff:
+                bonus_earned += (pct / 100.0) * eff
+            continue
+        if eff <= 0:
+            continue
+        graded = pct is not None
+        if not graded:
+            excluded_ungraded_weight += eff
+            excluded_ungraded_count += 1
+        possible = eff if graded else 0.0
+        earned = (pct or 0.0) / 100.0 * eff if graded else 0.0
+        units.append({
+            "kind": "item",
+            "name": item.get("name"),
+            "item": item,
+            "weight": eff,
+            "possible": possible,
+            "earned": earned or 0.0,
+            "graded": graded,
+            "percentage": pct,
+            "bonus": False,
+        })
+        uncat_defined += eff
+        uncat_items += 1
+        if graded:
+            uncat_graded += possible
+            uncat_earned += earned or 0.0
+            uncat_graded_items += 1
+
+    if uncat_items:
+        category_summary.append({
+            "category": "Uncategorized",
+            "category_weight": None,
+            "weight_defined": round(uncat_defined, 2),
+            "weight_graded": round(uncat_graded, 2),
+            "weight_earned": round(uncat_earned, 2),
+            "percentage": round(uncat_earned / uncat_graded * 100.0, 2) if uncat_graded > 0 else None,
+            "item_count": uncat_items,
+            "graded_count": uncat_graded_items,
+            "source": "d2l",
+        })
+    category_summary.sort(key=lambda g: (-(g["weight_defined"] or 0.0), g["category"] or ""))
+
+    defined = sum(unit["weight"] for unit in units)
+    graded_weight = sum(unit["possible"] for unit in units if unit["graded"])
+    earned_weight = sum(unit["earned"] for unit in units if unit["graded"]) + bonus_earned
+
+    planned = [it for it in uncategorized if it.get("planned")]
+    planned_weight = sum(as_float(it.get("effective_weight")) or 0.0 for it in planned)
+    planned_scored = [it for it in planned if as_float(it.get("percentage")) is not None]
+    planned_earned = sum(
+        (as_float(it.get("percentage")) or 0.0) / 100.0 * (as_float(it.get("effective_weight")) or 0.0)
+        for it in planned_scored
+    )
+
+    graded_count = sum(1 for it in counting if as_float(it.get("percentage")) is not None and not it.get("planned"))
+    counted_items = len(counting)
+
+    invalid = defined > 100.0 + WEIGHT_TOLERANCE or graded_weight > 100.0 + WEIGHT_TOLERANCE
+    if invalid:
+        reason = (
+            f"Defined weights total {defined:.2f}% (>100%) after removing aggregate items. "
+            f"The D2L gradebook and/or manual entries are inconsistent, so this course's result is "
+            f"suppressed rather than shown incorrectly."
+        )
+        warnings.append(reason)
+        course.update({
+            "standing_percentage": None,
+            "letter_grade": "—",
+            "weighted_points_earned": None,
+            "bonus_points_earned": None,
+            "weight_completed_pct": None,
+            "weight_remaining_pct": None,
+            "total_defined_weight_pct": None,
+            "defined_weight_raw_pct": round(defined, 2),
+            "graded_item_count": graded_count,
+            "item_count": counted_items,
+            "invalid": True,
+            "invalid_reason": reason,
+            "projection": {
+                "worst_case_pct": None,
+                "expected_pct": None,
+                "best_case_pct": None,
+                "target_pct": as_float(course.get("target_percentage")),
+                "needed_for_target_pct": None,
+                "remaining_weight": None,
+                "planned_weight": round(planned_weight, 2),
+            },
+            "category_summary": category_summary,
+        })
+        course["warnings"] = list(dict.fromkeys(warnings))
+        return
+
+    total_earned = earned_weight
+    standing = round(total_earned / graded_weight * 100.0, 2) if graded_weight > 0 else None
+    remaining = round(max(0.0, 100.0 - graded_weight), 2)
+    worst = round(total_earned, 2) if graded_weight > 0 else standing
+    best = round(total_earned + remaining, 2) if graded_weight > 0 else None
+    neutral = (standing or 0.0) / 100.0
+    unplanned_remaining = max(0.0, remaining - planned_weight)
+    expected = (
+        round(total_earned + planned_earned + neutral * unplanned_remaining, 2)
+        if graded_weight > 0
+        else None
+    )
+    if excluded_ungraded_count:
+        warnings.append(
+            f"Excluded {excluded_ungraded_count} ungraded item(s) worth {excluded_ungraded_weight:.2f}% "
+            f"from the current standing; they count as remaining work, not as zeros. Add a manual override "
+            f"with \"points_earned\": 0 (or a manual item worth 0) to count one as zero."
+        )
+    if planned_weight > remaining:
+        warnings.append(
+            f"Planned what-if items total {planned_weight:.2f}% but only {remaining:.2f}% of the course "
+            f"weight is still ungraded; projections cap behaviour at that remaining weight."
+        )
+
+    target = as_float(course.get("target_percentage"))
+    needed = None
+    if target is not None and remaining > 0:
+        needed = round((target - total_earned) / remaining * 100.0, 2)
+
+    course.update({
+        "standing_percentage": standing,
+        "letter_grade": letter_grade(standing),
+        "weighted_points_earned": round(total_earned, 2) if graded_weight > 0 else None,
+        "bonus_points_earned": round(bonus_earned, 3),
+        "weight_completed_pct": round(graded_weight, 2),
+        "weight_remaining_pct": remaining,
+        "total_defined_weight_pct": round(defined, 2),
+        "defined_weight_raw_pct": round(defined, 2),
+        "graded_item_count": graded_count,
+        "item_count": counted_items,
+        "invalid": False,
+        "invalid_reason": None,
+        "projection": {
+            "worst_case_pct": worst,
+            "expected_pct": expected,
+            "best_case_pct": best,
+            "target_pct": target,
+            "needed_for_target_pct": needed,
+            "remaining_weight": remaining,
+            "planned_weight": round(planned_weight, 2),
+        },
+        "category_summary": category_summary,
+    })
+    course["warnings"] = list(dict.fromkeys(warnings))
+
+
+def build_course_grades(
+    org_id: int,
+    course_name: str,
+    objs_data,
+    cats_data,
+    vals_data,
+    statuses: dict | None = None,
+    final_data=None,
+) -> dict:
+    """Pure builder: turns raw Valence grade payloads into one course grade record."""
+    categories_by_id: dict[int, dict] = {}
+    for cat in cats_data if isinstance(cats_data, list) else []:
+        cid = cat.get("Id")
+        if cid is None:
+            continue
+        categories_by_id[int(cid)] = {
+            "id": int(cid),
+            "name": cat.get("Name"),
+            "weight": as_float(cat.get("Weight")),
+            "max_points": as_float(cat.get("MaxPoints")),
+            "drop_lowest": int(cat.get("NumberOfLowestToDrop") or 0),
+            "drop_highest": int(cat.get("NumberOfHighestToDrop") or 0),
+            "exclude_from_final": bool(cat.get("ExcludeFromFinalGrade")),
+            "value": None,
+            "source": "d2l",
+        }
+
+    values_by_id: dict[int, dict] = {}
+    for val in vals_data if isinstance(vals_data, list) else []:
+        oid = val.get("GradeObjectIdentifier")
+        if oid is None:
+            continue
+        parsed = parse_grade_value(val)
+        oid = int(oid)
+        if oid in categories_by_id:
+            categories_by_id[oid]["value"] = parsed
+        else:
+            values_by_id[oid] = parsed
+
+    objects_by_id: dict[int, dict] = {}
+    for obj in objs_data if isinstance(objs_data, list) else []:
+        oid = obj.get("Id")
+        if oid is not None:
+            objects_by_id[int(oid)] = obj
+
+    items = []
+    for oid in sorted(set(objects_by_id) | set(values_by_id)):
+        obj = objects_by_id.get(oid) or {}
+        val = values_by_id.get(oid) or {}
+        raw_type = obj.get("GradeType", val.get("GradeObjectType"))
+        type_known = normalize_grade_type(raw_type) is not None
+        numeric = is_numeric_grade_type(raw_type) or (not type_known and val.get("points_earned") is not None)
+
+        cat_id = obj.get("CategoryId")
+        if cat_id in (0, "0", None):
+            cat_id = None
+        else:
+            cat_id = int(cat_id)
+        cat = categories_by_id.get(cat_id) if cat_id is not None else None
+
+        item = {
+            "grade_object_id": oid,
+            "name": obj.get("Name") or val.get("displayed_grade") or f"Item_{oid}",
+            "type_id": normalize_grade_type(raw_type),
+            "type_name": grade_type_name(raw_type),
+            "category_id": cat_id,
+            "category": (cat or {}).get("name"),
+            "category_weight": (cat or {}).get("weight"),
+            "item_weight": as_float(obj.get("Weight")) if numeric else None,
+            "points_earned": as_float(val.get("points_earned")),
+            "points_possible": as_float(val.get("points_possible"))
+            if as_float(val.get("points_possible")) not in (None, 0)
+            else as_float(obj.get("MaxPoints")),
+            "weighted_numerator": as_float(val.get("weighted_numerator")),
+            "weighted_denominator": as_float(val.get("weighted_denominator")),
+            "counts_toward_final": numeric and not bool(obj.get("ExcludeFromFinalGradeCalculation")),
+            "is_bonus": bool(obj.get("IsBonus")),
+            "planned": False,
+            "source": "d2l",
+            "displayed_grade": val.get("displayed_grade"),
+            "comments": val.get("comments"),
+            "delta_percentage": None,
+        }
+        refresh_item_percentage(item)
+        items.append(item)
+
+    final_grade = None
+    if isinstance(final_data, dict):
+        f_num = as_float(final_data.get("PointsNumerator"))
+        f_den = as_float(final_data.get("PointsDenominator"))
+        final_grade = {
+            "displayed_grade": final_data.get("DisplayedGrade"),
+            "points_earned": f_num,
+            "points_possible": f_den,
+            "percentage": round(f_num / f_den * 100.0, 2) if (f_num is not None and f_den) else None,
+        }
+
+    course = {
+        "org_unit_id": org_id,
+        "course_name": course_name,
+        "weighting_mode": detect_weighting_mode(items, list(categories_by_id.values())),
+        "weight_unit": "points",
+        "api_statuses": statuses or {},
+        "final_grade": final_grade,
+        "d2l_final_percentage": (final_grade or {}).get("percentage"),
+        "categories": list(categories_by_id.values()),
+        "items": items,
+        "warnings": [],
+        "target_percentage": DEFAULT_TARGET_PCT,
+        "manual_entry_count": 0,
+        "invalid": False,
+        "invalid_reason": None,
+    }
+    assign_effective_weights(course)
+    compute_course_totals(course)
+    return course
+
+
 async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, course_name: str) -> dict:
     base = f"{origin}/d2l/api/le/{LE_API_VERSION}/{org_id}/grades"
 
@@ -233,151 +1074,382 @@ async def fetch_course_grades(api: APIRequestContext, origin: str, org_id: int, 
         fetch_json_safe(api, f"{base}/final/values/myGradeValue"),
     )
 
-    categories_by_id = {}
-    if isinstance(cats_data, list):
-        for cat in cats_data:
-            cid = cat.get("Id")
-            if cid is not None:
-                categories_by_id[cid] = {
-                    "id": cid,
-                    "name": cat.get("Name"),
-                    "weight": cat.get("Weight"),
-                    "max_points": cat.get("MaxPoints"),
-                }
-
-    objects_by_id = {}
-    if isinstance(objs_data, list):
-        for obj in objs_data:
-            oid = obj.get("Id")
-            if oid is not None:
-                objects_by_id[oid] = obj
-
-    values_by_id = {}
-    if isinstance(vals_data, list):
-        for val in vals_data:
-            oid = val.get("GradeObjectIdentifier")
-            if oid is not None:
-                values_by_id[int(oid)] = val
-
-    items_per_category: dict[int, int] = {}
-    for oid in set(objects_by_id.keys()) | set(values_by_id.keys()):
-        cid = (objects_by_id.get(oid) or {}).get("CategoryId")
-        if cid is not None:
-            items_per_category[cid] = items_per_category.get(cid, 0) + 1
-
-    all_ids = sorted(set(objects_by_id.keys()) | set(values_by_id.keys()))
-    items = []
-    graded_earned = 0.0
-    graded_possible = 0.0
-    weighted_earned_sum = 0.0
-    weighted_possible_sum = 0.0
-    total_defined_weight = 0.0
-
-    for oid in all_ids:
-        obj = objects_by_id.get(oid, {})
-        val = values_by_id.get(oid, {})
-
-        cat_id = obj.get("CategoryId")
-        cat_info = categories_by_id.get(cat_id) if cat_id else None
-
-        points_num = val.get("PointsNumerator")
-        points_den = val.get("PointsDenominator") or obj.get("MaxPoints")
-        weighted_num = val.get("WeightedNumerator")
-        weighted_den = val.get("WeightedDenominator")
-
-        raw_item_weight = obj.get("Weight")
-        if raw_item_weight is not None:
-            effective_weight = float(raw_item_weight)
-        elif weighted_den is not None:
-            effective_weight = float(weighted_den)
-        elif cat_info and cat_info.get("weight") is not None and cat_id in items_per_category:
-            effective_weight = round(float(cat_info["weight"]) / items_per_category[cat_id], 4)
-        else:
-            effective_weight = None
-
-        if effective_weight is not None:
-            total_defined_weight += effective_weight
-
-        percentage = None
-        is_graded = points_num is not None and points_den not in (None, 0)
-        if is_graded:
-            percentage = round((float(points_num) / float(points_den)) * 100, 2)
-            graded_earned += float(points_num)
-            graded_possible += float(points_den)
-
-        if weighted_num is not None and weighted_den not in (None, 0):
-            weighted_earned_sum += float(weighted_num)
-            weighted_possible_sum += float(weighted_den)
-        elif is_graded and effective_weight is not None:
-            weighted_earned_sum += (float(points_num) / float(points_den)) * effective_weight
-            weighted_possible_sum += effective_weight
-
-        items.append({
-            "grade_object_id": oid,
-            "name": obj.get("Name") or val.get("GradeObjectName") or f"Item_{oid}",
-            "type_id": obj.get("GradeType") or val.get("GradeObjectType"),
-            "category": cat_info["name"] if cat_info else None,
-            "category_weight": cat_info["weight"] if cat_info else None,
-            "item_weight": round(effective_weight, 2) if effective_weight is not None else None,
-            "points_earned": points_num,
-            "points_possible": points_den,
-            "percentage": percentage,
-            "weighted_earned": round(weighted_num, 3) if weighted_num is not None else (
-                round((float(points_num) / float(points_den)) * effective_weight, 3)
-                if (is_graded and effective_weight is not None) else None
-            ),
-            "weighted_possible": round(weighted_den, 3) if weighted_den is not None else (
-                round(effective_weight, 3) if effective_weight is not None else None
-            ),
-            "displayed_grade": val.get("DisplayedGrade"),
-            "comments": (val.get("Comments") or {}).get("Text"),
-        })
-
-    final_grade = None
-    if isinstance(final_data, dict):
-        f_num = final_data.get("PointsNumerator")
-        f_den = final_data.get("PointsDenominator")
-        final_grade = {
-            "displayed_grade": final_data.get("DisplayedGrade"),
-            "points_earned": f_num,
-            "points_possible": f_den,
-            "percentage": round((f_num / f_den) * 100, 2) if (f_num is not None and f_den) else None,
-        }
-
-    computed_standing_pct = None
-    if final_grade and final_grade.get("percentage") is not None:
-        computed_standing_pct = final_grade["percentage"]
-    elif weighted_possible_sum > 0:
-        computed_standing_pct = round((weighted_earned_sum / weighted_possible_sum) * 100, 2)
-    elif graded_possible > 0:
-        computed_standing_pct = round((graded_earned / graded_possible) * 100, 2)
-
-    weight_cap = round(total_defined_weight, 2) if total_defined_weight > 0 else 100.0
-    weight_completed = round(weighted_possible_sum, 2) if weighted_possible_sum > 0 else 0.0
-    weight_remaining = round(max(0.0, weight_cap - weight_completed), 2)
-    weighted_earned_total = round(weighted_earned_sum, 2) if weighted_possible_sum > 0 else None
-
-    return {
-        "org_unit_id": org_id,
-        "course_name": course_name,
-        "standing_percentage": computed_standing_pct,
-        "weighted_points_earned": weighted_earned_total,
-        "weight_completed_pct": weight_completed,
-        "weight_remaining_pct": weight_remaining,
-        "total_defined_weight_pct": weight_cap,
-        "graded_points_earned": round(graded_earned, 2),
-        "graded_points_possible": round(graded_possible, 2),
-        "api_statuses": {
+    return build_course_grades(
+        org_id,
+        course_name,
+        objs_data,
+        cats_data,
+        vals_data,
+        statuses={
             "values": vals_status,
             "objects": objs_status,
             "categories": cats_status,
             "final": final_status,
         },
-        "final_grade": final_grade,
-        "categories": list(categories_by_id.values()),
-        "items": items,
+        final_data=final_data,
+    )
+
+
+# --------------------------------------------------------------------------------------
+# Manual grade entries (items that never make it into D2L)
+# --------------------------------------------------------------------------------------
+MANUAL_GRADES_PATH = GRADES_DIR / "manual_grades.json"
+
+
+def slugify_id(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")
+    return slug or "item"
+
+
+def load_manual_grades(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            return data
+        print(f"[WARN] {path} must contain a JSON object; ignoring manual entries.")
+    except Exception as exc:
+        print(f"[WARN] Could not parse {path}: {exc}")
+    return {}
+
+
+def manual_config_for_course(manual: dict, course: dict) -> dict:
+    courses_cfg = manual.get("courses") or {}
+    if not isinstance(courses_cfg, dict):
+        return {}
+    org_key = str(course.get("org_unit_id"))
+    name = str(course.get("course_name") or "")
+    for key in (org_key, name, name.lower()):
+        if key in courses_cfg:
+            return courses_cfg.get(key) or {}
+    for key, cfg in courses_cfg.items():
+        if str(key).strip().lower() == name.strip().lower():
+            return cfg or {}
+    return {}
+
+
+MANUAL_ITEM_FIELDS = {
+    "name",
+    "category",
+    "category_weight",
+    "weight",
+    "item_weight",
+    "points_earned",
+    "points_possible",
+    "percentage",
+    "is_bonus",
+    "counts_toward_final",
+    "planned",
+    "displayed_grade",
+    "comments",
+}
+
+
+def find_grade_item(course: dict, key: str) -> dict | None:
+    key_str = str(key)
+    for item in course.get("items") or []:
+        if str(item.get("grade_object_id")) == key_str:
+            return item
+    for item in course.get("items") or []:
+        if str(item.get("name") or "").strip().lower() == key_str.strip().lower():
+            return item
+    return None
+
+
+def find_category(course: dict, name: str) -> dict | None:
+    wanted = str(name or "").strip().lower()
+    if not wanted:
+        return None
+    for cat in course.get("categories") or []:
+        if str(cat.get("name") or "").strip().lower() == wanted:
+            return cat
+    return None
+
+
+def make_manual_category(course: dict, name: str, weight: float | None) -> dict:
+    cat = {
+        "id": f"manual-cat::{slugify_id(name)}",
+        "name": name,
+        "weight": weight,
+        "max_points": None,
+        "drop_lowest": 0,
+        "drop_highest": 0,
+        "exclude_from_final": False,
+        "value": None,
+        "source": "manual",
+    }
+    course.setdefault("categories", []).append(cat)
+    return cat
+
+
+def build_manual_item(entry: dict, course: dict) -> dict:
+    name = str(entry.get("name") or "Manual item").strip()
+    earned = as_float(entry.get("points_earned"))
+    possible = as_float(entry.get("points_possible"))
+    pct = as_float(entry.get("percentage"))
+    if pct is None and earned is not None and possible not in (None, 0):
+        pct = round(earned / possible * 100.0, 2)
+
+    item = {
+        "grade_object_id": f"manual::{course.get('org_unit_id')}::{slugify_id(name)}",
+        "name": name,
+        "type_id": None,
+        "type_name": "Manual",
+        "category_id": None,
+        "category": entry.get("category"),
+        "category_weight": as_float(entry.get("category_weight")),
+        "item_weight": as_float(entry.get("weight", entry.get("item_weight"))),
+        "points_earned": earned,
+        "points_possible": possible,
+        "weighted_numerator": None,
+        "weighted_denominator": None,
+        "percentage": pct,
+        "counts_toward_final": bool(entry.get("counts_toward_final", True)),
+        "is_bonus": bool(entry.get("is_bonus", False)),
+        "planned": bool(entry.get("planned", False)),
+        "source": "manual",
+        "displayed_grade": entry.get("displayed_grade"),
+        "comments": entry.get("comments"),
+        "delta_percentage": None,
+    }
+    refresh_item_percentage(item)
+    return item
+
+
+def apply_manual_grades(courses: list[dict], manual: dict, default_target: float = DEFAULT_TARGET_PCT) -> None:
+    """Merge manual items/overrides into fetched courses and recompute all totals."""
+    top_target = as_float(manual.get("default_target_percentage")) if manual else None
+    target_default = top_target if top_target is not None else default_target
+
+    for course in courses:
+        cfg = manual_config_for_course(manual, course) if manual else {}
+        course["target_percentage"] = as_float(cfg.get("target_percentage", target_default))
+        course["manual_entry_count"] = 0
+
+        if not cfg:
+            assign_effective_weights(course)
+            compute_course_totals(course)
+            continue
+
+        if cfg.get("weighting_mode") in {"weights", "points"}:
+            course["weighting_mode"] = cfg["weighting_mode"]
+
+        applied = 0
+        for key, patch in (cfg.get("overrides") or {}).items():
+            if not isinstance(patch, dict):
+                continue
+            item = find_grade_item(course, key)
+            if item is None:
+                print(f"[MANUAL] {course['course_name']}: override target '{key}' not found, skipped.")
+                continue
+            for field, value in patch.items():
+                if field not in MANUAL_ITEM_FIELDS:
+                    continue
+                if field in {"weight", "item_weight"}:
+                    item["item_weight"] = as_float(value)
+                elif field in {"category_weight", "points_earned", "points_possible", "percentage"}:
+                    item[field] = as_float(value)
+                elif field in {"is_bonus", "counts_toward_final", "planned"}:
+                    item[field] = bool(value)
+                elif field == "name":
+                    item["name"] = str(value)
+                else:
+                    item[field] = value
+            # An explicit percentage override wins unless the patch also sets points.
+            if "percentage" in patch and not ({"points_earned", "points_possible"} & set(patch)):
+                possible = as_float(item.get("points_possible"))
+                pct = as_float(patch.get("percentage"))
+                if possible not in (None, 0) and pct is not None:
+                    item["points_earned"] = round(pct / 100.0 * possible, 2)
+            refresh_item_percentage(item)
+            item["source"] = "manual-override"
+            applied += 1
+
+        for entry in cfg.get("items") or []:
+            if not isinstance(entry, dict):
+                continue
+            item = build_manual_item(entry, course)
+            cat = find_category(course, item.get("category") or "")
+            if cat is None and item.get("category") and as_float(entry.get("category_weight")) is not None:
+                cat = make_manual_category(course, item["category"], as_float(entry.get("category_weight")))
+            # What-if items are always standalone remaining work, never part of a real category.
+            if cat is not None and not item.get("planned"):
+                item["category_id"] = cat["id"]
+                item["category_weight"] = cat.get("weight")
+            else:
+                item["category_id"] = None
+            course.setdefault("items", []).append(item)
+            applied += 1
+
+        category_weights = cfg.get("category_weights") or {}
+        if isinstance(category_weights, dict) and category_weights:
+            for name, weight in category_weights.items():
+                weight = as_float(weight)
+                if weight is None:
+                    continue
+                cat = find_category(course, name)
+                if cat is None:
+                    cat = make_manual_category(course, str(name), weight)
+                # Changing a category weight just rescales its contribution; item shares are
+                # recomputed from the new weight, so nothing else is needed here.
+                cat["weight"] = weight
+                wanted = str(name).strip().lower()
+                for item in course.get("items") or []:
+                    if str(item.get("category") or "").strip().lower() == wanted:
+                        item["category_weight"] = weight
+                        item["category_id"] = cat["id"]
+
+        course["manual_entry_count"] = applied
+        assign_effective_weights(course)
+        compute_course_totals(course)
+        if applied:
+            print(f"[MANUAL] {course['course_name']}: merged {applied} manual entr{'y' if applied == 1 else 'ies'}.")
+
+    known_keys = {str(c.get("org_unit_id")) for c in courses} | {
+        str(c.get("course_name") or "") for c in courses
+    } | {str(c.get("course_name") or "").lower() for c in courses}
+    for key in (manual.get("courses") or {}) if isinstance(manual.get("courses"), dict) else {}:
+        if str(key) not in known_keys and str(key).lower() not in known_keys:
+            print(f"[MANUAL] Course entry '{key}' did not match any active course; ignored.")
+
+
+def find_manual_key(courses_cfg: dict, course: dict) -> str | None:
+    """Find the key a course already uses in manual_grades.json (id, name, or case-insensitive name)."""
+    if not isinstance(courses_cfg, dict):
+        return None
+    org_key = str(course.get("org_unit_id"))
+    name = str(course.get("course_name") or "")
+    if org_key in courses_cfg:
+        return org_key
+    if name in courses_cfg:
+        return name
+    for key in courses_cfg:
+        if str(key).strip().lower() == name.strip().lower():
+            return key
+    return None
+
+
+MANUAL_HELP = [
+    "Edit this file freely; it is refreshed each run but your targets/items/overrides are kept.",
+    "'target_percentage' (or 'default_target_percentage') sets the grade the projection aims for.",
+    "To add work that is not in D2L, copy '_example_item' into this course's 'items' array and edit it.",
+    "Count a missing submission as zero with overrides: {\"Exact item name\": {\"points_earned\": 0}}.",
+    "In a weighted course, 'weight' is the item's course weight (or its share inside 'category').",
+    "Keys starting with '_' are informational and ignored.",
+]
+
+
+def build_course_manual_entry(course: dict) -> dict:
+    """Build one compact course block with a single copy-paste example."""
+    items = course.get("items") or []
+    mode = course.get("weighting_mode") or "points"
+
+    example = {
+        "name": "Example: assignment or midterm (edit me)",
+        "points_earned": 9,
+        "points_possible": 10,
+    }
+    if mode == "weights":
+        category = next(
+            (
+                cat
+                for cat in course.get("categories") or []
+                if (as_float(cat.get("weight")) or 0) > 0 and not cat.get("exclude_from_final")
+            ),
+            None,
+        )
+        if category is not None:
+            cat_items = [
+                it
+                for it in items
+                if str(it.get("category_id")) == str(category.get("id")) and not it.get("planned")
+            ]
+            raw = [as_float(it.get("item_weight")) for it in cat_items if as_float(it.get("item_weight"))]
+            example["category"] = category.get("name")
+            example["weight"] = raw[0] if raw else 10
+        else:
+            example["weight"] = 10
+
+    return {
+        "_course": course.get("course_name"),
+        "target_percentage": DEFAULT_TARGET_PCT,
+        "items": [],
+        "overrides": {},
+        "category_weights": {},
+        "_example_item": example,
     }
 
+
+def build_manual_payload(courses: list[dict]) -> dict:
+    payload = {
+        "_help": list(MANUAL_HELP),
+        "default_target_percentage": DEFAULT_TARGET_PCT,
+        "courses": {},
+    }
+    for course in courses:
+        payload["courses"][str(course.get("org_unit_id"))] = build_course_manual_entry(course)
+    return payload
+
+
+def write_manual_grades_template(courses: list[dict], path: Path) -> None:
+    """Write a reference copy of the manual-grades schema (manual_grades.example.json)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(build_manual_payload(courses), indent=2), encoding="utf-8")
+
+
+MANUAL_META_KEYS = {"_course", "_example_item"}
+
+
+def ensure_manual_grades_file(courses: list[dict], path: Path) -> tuple[bool, bool]:
+    """
+    Create manual_grades.json if missing, otherwise add any new courses and refresh the
+    informational '_' fields. User values (targets, items, overrides, category_weights) are kept.
+    Returns (created, changed).
+    """
+    created = not path.exists()
+    if created:
+        payload = build_manual_payload(courses)
+    else:
+        payload = load_manual_grades(path)
+        if not isinstance(payload, dict) or not payload:
+            print(f"[MANUAL] {path} is empty or invalid; leaving it untouched. Fix or delete it.")
+            return False, False
+
+    courses_cfg = payload.get("courses")
+    if not isinstance(courses_cfg, dict):
+        courses_cfg = {}
+        payload["courses"] = courses_cfg
+    payload.setdefault("default_target_percentage", DEFAULT_TARGET_PCT)
+    if not isinstance(payload.get("_help"), list):
+        payload["_help"] = list(MANUAL_HELP)
+
+    for course in courses:
+        fresh = build_course_manual_entry(course)
+        key = find_manual_key(courses_cfg, course)
+        if key is None:
+            courses_cfg[str(course.get("org_unit_id"))] = fresh
+            continue
+        block = courses_cfg.get(key)
+        if not isinstance(block, dict):
+            block = {}
+        for stale_key in [k for k in block if str(k).startswith("_") and k not in MANUAL_META_KEYS]:
+            del block[stale_key]
+        for meta_key, value in fresh.items():
+            if meta_key.startswith("_"):
+                block[meta_key] = value
+        block.setdefault("target_percentage", fresh["target_percentage"])
+        block.setdefault("items", [])
+        block.setdefault("overrides", {})
+        block.setdefault("category_weights", {})
+        courses_cfg[key] = block
+
+    serialized = json.dumps(payload, indent=2)
+    if created or not path.exists() or path.read_text(encoding="utf-8-sig").strip() != serialized.strip():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(serialized, encoding="utf-8")
+        return created, True
+    return False, False
 
 def load_previous_snapshot() -> dict | None:
     """Load the latest archived grades snapshot from grades/history for delta computation."""
@@ -394,6 +1466,7 @@ def load_previous_snapshot() -> dict | None:
 
 def enrich_grade_intelligence(current_courses: list[dict], prev_snapshot: dict | None) -> list[dict]:
     """Attach score deltas against the prior snapshot and flag item-level changes."""
+    prev_version = prev_snapshot.get("grade_formula_version") if isinstance(prev_snapshot, dict) else None
     prev_by_org = {}
     if isinstance(prev_snapshot, dict):
         for c in prev_snapshot.get("courses") or []:
@@ -405,6 +1478,10 @@ def enrich_grade_intelligence(current_courses: list[dict], prev_snapshot: dict |
         org_id = course["org_unit_id"]
         prev_course = prev_by_org.get(org_id)
         prev_standing = prev_course.get("standing_percentage") if isinstance(prev_course, dict) else None
+        if prev_version != GRADE_FORMULA_VERSION:
+            # Snapshot generated with an older/different standing formula: skip the course-level
+            # delta for one run instead of showing a misleading jump.
+            prev_standing = None
         curr_standing = course.get("standing_percentage")
 
         standing_delta = None
@@ -452,208 +1529,623 @@ def export_grades_csv(courses_grades: list[dict], out_path: Path) -> None:
     """Export flattened grade records with course and item weights to a standard CSV file."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
         writer.writeheader()
 
         for course in courses_grades:
             items = course.get("items") or []
+            projection = course.get("projection") or {}
+            cat_avg = {
+                c.get("category"): c.get("percentage")
+                for c in (course.get("category_summary") or [])
+            }
+            course_row = {
+                "org_unit_id": course.get("org_unit_id"),
+                "course_name": course.get("course_name"),
+                "course_standing_pct": course.get("standing_percentage"),
+                "course_standing_delta_pct": course.get("standing_delta"),
+                "course_d2l_final_pct": course.get("d2l_final_percentage"),
+                "course_invalid": course.get("invalid"),
+                "course_invalid_reason": course.get("invalid_reason"),
+                "course_defined_weight_raw_pct": course.get("defined_weight_raw_pct"),
+                "course_weighting_mode": course.get("weighting_mode"),
+                "course_weight_completed_pct": course.get("weight_completed_pct"),
+                "course_weight_remaining_pct": course.get("weight_remaining_pct"),
+                "course_projection_worst_pct": projection.get("worst_case_pct"),
+                "course_projection_expected_pct": projection.get("expected_pct"),
+                "course_projection_best_pct": projection.get("best_case_pct"),
+                "course_target_pct": course.get("target_percentage"),
+                "course_needed_for_target_pct": projection.get("needed_for_target_pct"),
+            }
+
             if not items:
-                writer.writerow({
-                    "org_unit_id": course.get("org_unit_id"),
-                    "course_name": course.get("course_name"),
-                    "course_standing_pct": course.get("standing_percentage"),
-                    "course_standing_delta_pct": course.get("standing_delta"),
-                    "course_weight_completed_pct": course.get("weight_completed_pct"),
-                    "course_weight_remaining_pct": course.get("weight_remaining_pct"),
-                    "item_name": "(No grade items)",
-                })
+                writer.writerow({**course_row, "item_name": "(No grade items)"})
                 continue
 
             for item in items:
                 writer.writerow({
-                    "org_unit_id": course.get("org_unit_id"),
-                    "course_name": course.get("course_name"),
-                    "course_standing_pct": course.get("standing_percentage"),
-                    "course_standing_delta_pct": course.get("standing_delta"),
-                    "course_weight_completed_pct": course.get("weight_completed_pct"),
-                    "course_weight_remaining_pct": course.get("weight_remaining_pct"),
+                    **course_row,
                     "grade_object_id": item.get("grade_object_id"),
                     "category": item.get("category"),
                     "category_weight_pct": item.get("category_weight"),
+                    "category_avg_pct": cat_avg.get(item.get("category")),
                     "item_name": item.get("name"),
-                    "item_weight_pct": item.get("item_weight"),
+                    "item_weight": item.get("effective_weight"),
+                    "weight_unit": course.get("weight_unit"),
                     "points_earned": item.get("points_earned"),
                     "points_possible": item.get("points_possible"),
                     "percentage": item.get("percentage"),
                     "delta_percentage": item.get("delta_percentage"),
                     "weighted_earned": item.get("weighted_earned"),
                     "weighted_possible": item.get("weighted_possible"),
+                    "counts_toward_final": item.get("counts_toward_final"),
+                    "is_bonus": item.get("is_bonus"),
+                    "planned": item.get("planned"),
+                    "source": item.get("source", "d2l"),
                     "displayed_grade": item.get("displayed_grade"),
                     "comments": item.get("comments"),
                 })
 
 
-def render_grades_dashboard_png(courses_grades: list[dict], generated_at: str, out_path: Path) -> bool:
-    """Render an executive grade intelligence PNG dashboard with standing, weight progress, and deltas."""
-    if not HAS_MATPLOTLIB:
-        print("[WARN] matplotlib is not installed; skipping dashboard.png generation.")
-        return False
+# --------------------------------------------------------------------------------------
+# Dashboard rendering
+# --------------------------------------------------------------------------------------
+DASH_BG = "#0B1220"
+DASH_PANEL = "#16203A"
+DASH_PANEL_ALT = "#1B2742"
+DASH_BORDER = "#2C3A57"
+DASH_TEXT = "#E2E8F0"
+DASH_MUTED = "#93A3BC"
+DASH_ACCENT = "#38BDF8"
+DASH_GOOD = "#10B981"
+DASH_WARN = "#F59E0B"
+DASH_BAD = "#EF4444"
+DASH_BONUS = "#A78BFA"
 
-    plt.rcParams["font.sans-serif"] = "DejaVu Sans"
-    fig = plt.figure(figsize=(14, max(6.2, 1.15 * len(courses_grades) + 2.8)), dpi=150)
-    fig.patch.set_facecolor("#0F172A")
+
+def standing_color(pct: float | None) -> str:
+    if pct is None:
+        return "#475569"
+    if pct >= 80:
+        return DASH_GOOD
+    if pct >= 70:
+        return DASH_ACCENT
+    if pct >= 60:
+        return DASH_WARN
+    return DASH_BAD
+
+
+def clip_text(value, limit: int) -> str:
+    text = str(value if value is not None else "—")
+    return text if len(text) <= limit else text[: max(1, limit - 1)] + "…"
+
+
+def fmt_pct(value, digits: int = 2, missing: str = "—") -> str:
+    number = as_float(value)
+    return f"{number:.{digits}f}%" if number is not None else missing
+
+
+def fmt_weight(value, unit: str = "%", digits: int = 1, missing: str = "—") -> str:
+    number = as_float(value)
+    if number is None:
+        return missing
+    return f"{number:.{digits}f}%" if unit == "%" else f"{number:.{digits}f} pts"
+
+
+def style_panel(ax, title: str | None = None) -> None:
+    ax.set_facecolor(DASH_PANEL)
+    ax.tick_params(colors=DASH_TEXT, labelsize=8.6)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    for spine in ("bottom", "left"):
+        ax.spines[spine].set_color(DASH_BORDER)
+    if title:
+        ax.set_title(title, loc="left", color=DASH_TEXT, fontsize=10.5, fontweight="bold", pad=9)
+
+
+def style_table(table, header_color: str = DASH_ACCENT, row_height: float = 0.055) -> None:
+    table.auto_set_font_size(False)
+    table.set_fontsize(8.0)
+    for (row_idx, _col_idx), cell in table.get_celld().items():
+        cell.set_edgecolor(DASH_BORDER)
+        cell.set_linewidth(0.6)
+        cell.set_height(row_height)
+        if row_idx == 0:
+            cell.set_facecolor(DASH_PANEL_ALT)
+            cell.set_text_props(color=header_color, fontweight="bold")
+        else:
+            cell.set_facecolor(DASH_PANEL if row_idx % 2 else DASH_BG)
+            cell.set_text_props(color=DASH_TEXT)
+
+
+def empty_note(ax, message: str) -> None:
+    ax.axis("off")
+    ax.text(0.5, 0.5, message, ha="center", va="center", color=DASH_MUTED, fontsize=10, transform=ax.transAxes)
+
+
+def draw_overview_page(courses: list[dict], generated_at: str) -> "plt.Figure":
+    fig = plt.figure(figsize=(13.33, 8.2), dpi=120)
+    fig.patch.set_facecolor(DASH_BG)
+
+    standings = [as_float(c.get("standing_percentage")) for c in courses]
+    known = [s for s in standings if s is not None]
+    average = round(sum(known) / len(known), 2) if known else None
+    graded_items = sum(c.get("graded_item_count") or 0 for c in courses)
+
+    fig.suptitle("D2L Grade Intelligence Dashboard", fontsize=18, fontweight="bold", color="#F8FAFC", y=0.965)
+    fig.text(
+        0.5,
+        0.918,
+        f"{len(courses)} active course(s) · {graded_items} graded item(s) · average standing "
+        f"{fmt_pct(average)} ({letter_grade(average)}) · snapshot {generated_at}",
+        ha="center",
+        fontsize=9.5,
+        color=DASH_MUTED,
+    )
 
     gs = fig.add_gridspec(
+        3,
         2,
-        2,
-        height_ratios=[3.2, 1.45],
-        width_ratios=[1.35, 1.0],
-        hspace=0.45,
-        wspace=0.16,
-        left=0.22,
-        right=0.96,
-        top=0.84,
-        bottom=0.09,
+        height_ratios=[1.55, 0.12, 1.0],
+        width_ratios=[1.3, 1.0],
+        hspace=0.30,
+        wspace=0.22,
+        left=0.235,
+        right=0.965,
+        top=0.86,
+        bottom=0.075,
     )
     ax_bar = fig.add_subplot(gs[0, 0])
-    ax_wt = fig.add_subplot(gs[0, 1])
-    ax_tbl = fig.add_subplot(gs[1, :])
+    ax_weight = fig.add_subplot(gs[0, 1])
+    ax_key = fig.add_subplot(gs[1, :])
+    ax_needed = fig.add_subplot(gs[2, 0])
+    ax_changes = fig.add_subplot(gs[2, 1])
+    ax_key.set_facecolor(DASH_BG)
+    ax_key.axis("off")
 
-    fig.suptitle("D2L Grade Intelligence Dashboard", fontsize=15, fontweight="bold", color="#F8FAFC", y=0.95)
-    fig.text(0.5, 0.905, f"Snapshot: {generated_at}", ha="center", fontsize=9.5, color="#94A3B8")
-
-    ordered = list(reversed(courses_grades))
-    labels = [c["course_name"][:32] for c in ordered]
+    ordered = list(reversed(courses)) if courses else []
     y_pos = list(range(len(ordered)))
+    labels = [clip_text(c.get("course_name"), 30) for c in ordered]
+    values = [as_float(c.get("standing_percentage")) for c in ordered]
 
-    ax_bar.set_facecolor("#1E293B")
-    ax_bar.tick_params(colors="#E2E8F0", labelsize=9.5)
-    for spine in ("top", "right"):
-        ax_bar.spines[spine].set_visible(False)
-    for spine in ("bottom", "left"):
-        ax_bar.spines[spine].set_color("#475569")
-    ax_bar.set_xlim(0, 114)
-    ax_bar.set_xlabel("Standing (%)", color="#CBD5E1", fontsize=9.5)
-    ax_bar.set_title("Course Standing & Snapshot Delta", loc="left", color="#F8FAFC", fontsize=11, fontweight="bold", pad=10)
-    ax_bar.axvline(80, color="#64748B", linestyle="--", linewidth=1, alpha=0.75)
+    if not ordered:
+        empty_note(ax_bar, "No active courses discovered.")
+        empty_note(ax_weight, "")
+        empty_note(ax_needed, "")
+        empty_note(ax_changes, "")
+        return fig
+    # --- Course standing -----------------------------------------------------------------
+    style_panel(ax_bar, "Course Standing & Snapshot Delta")
+    ax_bar.set_xlim(0, 108)
+    ax_bar.set_xlabel("Graded standing (%)", color=DASH_MUTED, fontsize=8.6)
+    ax_bar.axvline(80, color=DASH_MUTED, linestyle="--", linewidth=0.9, alpha=0.55)
+    ax_bar.axvline(90, color=DASH_MUTED, linestyle=":", linewidth=0.9, alpha=0.35)
 
-    values = [c["standing_percentage"] if c.get("standing_percentage") is not None else 0.0 for c in ordered]
-    has_val = [c.get("standing_percentage") is not None for c in ordered]
-
-    colors = []
-    for pct, valid in zip(values, has_val):
-        if not valid:
-            colors.append("#475569")
-        elif pct >= 80:
-            colors.append("#10B981")
-        elif pct >= 70:
-            colors.append("#38BDF8")
-        elif pct >= 60:
-            colors.append("#F59E0B")
-        else:
-            colors.append("#EF4444")
-
-    bars = ax_bar.barh(y_pos, values, height=0.56, color=colors, edgecolor="none")
+    bar_values = [v if v is not None else 0.0 for v in values]
+    bars = ax_bar.barh(y_pos, bar_values, height=0.58, color=[standing_color(v) for v in values], edgecolor="none")
     ax_bar.set_yticks(y_pos)
-    ax_bar.set_yticklabels(labels, color="#F1F5F9", fontsize=9.5)
+    ax_bar.set_yticklabels(labels, color=DASH_TEXT, fontsize=8.8)
+    ax_bar.grid(axis="x", color=DASH_BORDER, alpha=0.35, linewidth=0.6)
+    ax_bar.set_axisbelow(True)
 
-    for bar, course, valid in zip(bars, ordered, has_val):
-        pct = course.get("standing_percentage")
+    for bar, course, value in zip(bars, ordered, values):
         delta = course.get("standing_delta")
-        delta_str = f" ({delta:+.2f}%)" if delta is not None else ""
-        text_label = f"{pct:.2f}%{delta_str}" if valid else "N/A"
-        ax_bar.text(
-            min(bar.get_width() + 1.4, 112.0),
-            bar.get_y() + bar.get_height() / 2,
-            text_label,
-            va="center",
-            ha="left",
-            color="#F8FAFC",
-            fontsize=8.8,
-            fontweight="bold",
-        )
-
-    ax_wt.set_facecolor("#1E293B")
-    ax_wt.tick_params(colors="#E2E8F0", labelsize=9.5)
-    for spine in ("top", "right"):
-        ax_wt.spines[spine].set_visible(False)
-    for spine in ("bottom", "left"):
-        ax_wt.spines[spine].set_color("#475569")
-    ax_wt.set_xlim(0, 118)
-    ax_wt.set_xlabel("Course Weight (%)", color="#CBD5E1", fontsize=9.5)
-    ax_wt.set_title("Weight Progress (Earned / Lost / Remaining)", loc="left", color="#F8FAFC", fontsize=11, fontweight="bold", pad=10)
-    ax_wt.set_yticks(y_pos)
-    ax_wt.set_yticklabels([""] * len(ordered))
-
-    earned_w = []
-    lost_w = []
-    rem_w = []
-    for c in ordered:
-        w_comp = float(c.get("weight_completed_pct") or 0.0)
-        w_rem = float(c.get("weight_remaining_pct") or 0.0)
-        w_earn = float(c.get("weighted_points_earned") or 0.0)
-        w_lost = max(0.0, round(w_comp - w_earn, 2))
-        earned_w.append(w_earn)
-        lost_w.append(w_lost)
-        rem_w.append(w_rem)
-
-    ax_wt.barh(y_pos, earned_w, height=0.56, color="#10B981", label="Earned Weight")
-    ax_wt.barh(y_pos, lost_w, left=earned_w, height=0.56, color="#EF4444", alpha=0.85, label="Lost Weight")
-    left_rem = [e + l for e, l in zip(earned_w, lost_w)]
-    ax_wt.barh(y_pos, rem_w, left=left_rem, height=0.56, color="#334155", label="Remaining Weight")
-
-    for idx, c in enumerate(ordered):
-        w_comp = float(c.get("weight_completed_pct") or 0.0)
-        w_cap = float(c.get("total_defined_weight_pct") or 100.0)
-        total_bar = left_rem[idx] + rem_w[idx]
-        ax_wt.text(
-            min(total_bar + 1.5, 116.0),
-            y_pos[idx],
-            f"{w_comp:.1f}/{w_cap:.0f}%",
-            va="center",
-            ha="left",
-            color="#CBD5E1",
-            fontsize=8.5,
-            fontweight="bold",
-        )
-
-    ax_wt.legend(loc="lower right", frameon=True, facecolor="#0F172A", edgecolor="#334155", labelcolor="#E2E8F0", fontsize=8)
-
-    ax_tbl.set_facecolor("#0F172A")
-    ax_tbl.axis("off")
-
-    recent_rows = []
-    for c in courses_grades:
-        for ch in c.get("changed_items") or []:
-            d_txt = f"{ch['delta_pct']:+.2f}%" if ch.get("delta_pct") is not None else "New"
-            curr_txt = f"{ch['curr_pct']:.2f}%" if ch.get("curr_pct") is not None else "—"
-            recent_rows.append([c["course_name"][:28], ch["name"][:44], curr_txt, d_txt])
-
-    if not recent_rows:
-        recent_rows = [["—", "No score deltas detected vs. prior snapshot", "—", "—"]]
-
-    table = ax_tbl.table(
-        cellText=recent_rows[:6],
-        colLabels=["Course", "Updated Item", "Current %", "Delta"],
-        colWidths=[0.26, 0.46, 0.14, 0.14],
-        loc="center",
-        cellLoc="left",
-    )
-    table.auto_set_font_size(False)
-    table.set_fontsize(8.5)
-    for (row_idx, _col_idx), cell in table.get_celld().items():
-        cell.set_edgecolor("#334155")
-        if row_idx == 0:
-            cell.set_facecolor("#1E293B")
-            cell.set_text_props(color="#93C5FD", fontweight="bold")
+        delta_text = ""
+        if delta is not None:
+            delta_text = f" ({delta:+.2f})"
+        if value is not None:
+            text = f"{value:.2f}%{delta_text}"
+        elif course.get("invalid"):
+            text = "invalid weights — result suppressed"
         else:
-            cell.set_facecolor("#162032")
-            cell.set_text_props(color="#E2E8F0")
+            text = "no grades"
+        inside = bar.get_width() > 76
+        ax_bar.text(
+            bar.get_width() - 1.4 if inside else bar.get_width() + 1.4,
+            bar.get_y() + bar.get_height() / 2,
+            text,
+            va="center",
+            ha="right" if inside else "left",
+            color=DASH_BG if inside else DASH_TEXT,
+            fontsize=8.4,
+            fontweight="bold",
+        )
+        d2l_pct = as_float(course.get("d2l_final_percentage"))
+        if d2l_pct is not None:
+            ax_bar.plot([min(d2l_pct, 108)], [bar.get_y() + bar.get_height() / 2], marker="|", markersize=11,
+                        color="#F8FAFC", mew=1.6, alpha=0.85)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, facecolor=fig.get_facecolor())
-    plt.close(fig)
-    return True
+    ax_weight.set_xlim(0, 108)
+    ax_weight.set_xlabel("Course weight / points", color=DASH_MUTED, fontsize=8.6)
+    ax_weight.set_yticks(y_pos)
+    ax_weight.set_yticklabels([""] * len(ordered))
+    ax_weight.grid(axis="x", color=DASH_BORDER, alpha=0.35, linewidth=0.6)
+    ax_weight.set_axisbelow(True)
+    style_panel(ax_weight, "Weight Progress (earned / lost / remaining)")
+
+    earned_w, lost_w, rem_w = [], [], []
+    for course in ordered:
+        completed = as_float(course.get("weight_completed_pct")) or 0.0
+        earned = as_float(course.get("weighted_points_earned")) or 0.0
+        remaining = as_float(course.get("weight_remaining_pct")) or 0.0
+        earned_w.append(max(0.0, earned))
+        lost_w.append(max(0.0, completed - earned))
+        rem_w.append(max(0.0, remaining))
+
+    ax_weight.barh(y_pos, earned_w, height=0.58, color=DASH_GOOD, label="Earned")
+    ax_weight.barh(y_pos, lost_w, left=earned_w, height=0.58, color=DASH_BAD, alpha=0.85, label="Lost")
+    left_rem = [earned + lost for earned, lost in zip(earned_w, lost_w)]
+    ax_weight.barh(y_pos, rem_w, left=left_rem, height=0.58, color="#31415F", label="Remaining")
+
+    for idx, course in enumerate(ordered):
+        total = left_rem[idx] + rem_w[idx]
+        completed = as_float(course.get("weight_completed_pct")) or 0.0
+        defined = as_float(course.get("total_defined_weight_pct")) or 0.0
+        unit = course.get("weight_unit") or "%"
+        text = f"{completed:.1f}/{defined:.0f}{unit}" if defined else ""
+        if text:
+            ax_weight.text(
+                min(total + 1.5, 104),
+                y_pos[idx],
+                text,
+                va="center",
+                ha="left",
+                color=DASH_MUTED,
+                fontsize=7.8,
+                fontweight="bold",
+            )
+
+    # --- Weight progress -----------------------------------------------------------------
+    ax_key.legend(
+        handles=[
+            Patch(facecolor=DASH_GOOD, label="Earned weight"),
+            Patch(facecolor=DASH_BAD, alpha=0.85, label="Lost weight"),
+            Patch(facecolor="#31415F", label="Remaining weight"),
+            Line2D([], [], color="#F8FAFC", marker="|", linestyle="none", markersize=10, label="D2L final grade"),
+            Patch(facecolor="#475569", label="No grades yet"),
+        ],
+        loc="center", ncol=5, frameon=False, fontsize=7.6, labelcolor=DASH_MUTED,
+        handlelength=1.2, columnspacing=1.8,
+    )
+
+    # --- "What do I need" table ----------------------------------------------------------
+    style_panel(ax_needed, "What You Need on Remaining Work (per-course target)")
+    ax_needed.axis("off")
+    rows = []
+    for course in courses:
+        projection = course.get("projection") or {}
+        if course.get("invalid"):
+            rows.append([
+                clip_text(course.get("course_name"), 24),
+                "—",
+                "—",
+                fmt_pct(course.get("target_percentage"), 0),
+                "—",
+                "invalid weights",
+            ])
+            continue
+        needed = as_float(projection.get("needed_for_target_pct"))
+        if needed is None:
+            if course.get("standing_percentage") is None:
+                needed_text = "no grades"
+            else:
+                needed_text = "complete" if (as_float(projection.get("remaining_weight")) or 0) <= 0 else "—"
+        elif needed <= 0:
+            needed_text = "met"
+        elif needed > 100:
+            needed_text = "not reachable"
+        else:
+            needed_text = f"{needed:.1f}%"
+        rows.append([
+            clip_text(course.get("course_name"), 24),
+            fmt_pct(course.get("standing_percentage"), 1),
+            letter_grade(as_float(course.get("standing_percentage"))),
+            fmt_pct(course.get("target_percentage"), 0),
+            fmt_pct(projection.get("remaining_weight"), 1),
+            needed_text,
+        ])
+    if not rows:
+        empty_note(ax_needed, "No courses.")
+    else:
+        table = ax_needed.table(
+            cellText=rows,
+            colLabels=["Course", "Now", "Letter", "Target", "Left", "Needed"],
+            colWidths=[0.34, 0.12, 0.10, 0.12, 0.12, 0.20],
+            loc="upper center",
+            cellLoc="left",
+            bbox=[0, 0, 1, 1],
+        )
+        style_table(table, row_height=min(0.22, 0.85 / max(1, len(rows) + 1)))
+        table.auto_set_font_size(False)
+        table.set_fontsize(8.0)
+        for row_idx, row in enumerate(rows, start=1):
+            cell = table[(row_idx, 5)]
+            text = row[5]
+            if text in {"not reachable", "invalid weights", "—"}:
+                cell.set_text_props(color=DASH_BAD, fontweight="bold")
+            elif text == "complete":
+                cell.set_text_props(color=DASH_GOOD, fontweight="bold")
+            elif text == "met":
+                cell.set_text_props(color=DASH_GOOD, fontweight="bold")
+            elif text == "no grades":
+                cell.set_text_props(color=DASH_MUTED)
+            else:
+                cell.set_text_props(color=DASH_ACCENT, fontweight="bold")
+
+    # --- Recent changes ------------------------------------------------------------------
+    style_panel(ax_changes, "Recent Changes vs. Prior Snapshot")
+    ax_changes.axis("off")
+    rows = []
+    for course in courses:
+        for change in course.get("changed_items") or []:
+            delta = as_float(change.get("delta_pct"))
+            delta_text = f"{delta:+.2f}%" if delta is not None else "new"
+            rows.append([
+                clip_text(course.get("course_name"), 18),
+                clip_text(change.get("name"), 30),
+                fmt_pct(change.get("curr_pct"), 1),
+                delta_text,
+            ])
+    if not rows:
+        empty_note(ax_changes, "No score deltas detected vs. the previous snapshot.")
+    else:
+        table = ax_changes.table(
+            cellText=rows[:8],
+            colLabels=["Course", "Updated Item", "Current", "Delta"],
+            colWidths=[0.27, 0.45, 0.14, 0.14],
+            loc="upper center",
+            cellLoc="left",
+            bbox=[0, 0, 1, 1],
+        )
+        style_table(table, row_height=min(0.2, 0.8 / max(1, len(rows[:8]) + 1)))
+        for row_idx, row in enumerate(rows[:8], start=1):
+            delta_text = row[3]
+            if delta_text not in {"new", "—"}:
+                value = as_float(delta_text.rstrip("%"))
+                color = DASH_GOOD if (value or 0) >= 0 else DASH_BAD
+                table[(row_idx, 3)].set_text_props(color=color, fontweight="bold")
+
+    fig.text(0.965, 0.02, "D2L-Downloader · manual + D2L grades merged", ha="right", fontsize=7.4, color="#64748B")
+    return fig
+
+
+def draw_course_pages(course: dict, page_size: int = 20) -> list["plt.Figure"]:
+    items = list(course.get("items") or [])
+    visible_items = [it for it in items if it.get("counts_toward_final", True)] or items
+    chunks = [visible_items[i : i + page_size] for i in range(0, len(visible_items), page_size)] or [[]]
+
+    figures = []
+    for page_idx, chunk in enumerate(chunks):
+        fig = plt.figure(figsize=(13.33, 8.2), dpi=120)
+        fig.patch.set_facecolor(DASH_BG)
+
+        standing = as_float(course.get("standing_percentage"))
+        projection = course.get("projection") or {}
+        unit = course.get("weight_unit") or "%"
+        header_suffix = f"  ·  page {page_idx + 1}/{len(chunks)}" if len(chunks) > 1 else ""
+
+        fig.text(0.035, 0.955, clip_text(course.get("course_name"), 62), fontsize=17, fontweight="bold", color="#F8FAFC")
+        if course.get("invalid"):
+            subtitle = (
+                f"Standing — (result suppressed)  ·  weights total "
+                f"{as_float(course.get('defined_weight_raw_pct')) or 0:.2f}% (>100%)  ·  "
+                f"{course.get('graded_item_count', 0)}/{course.get('item_count', 0)} items graded"
+                f"{header_suffix}"
+            )
+        else:
+            completed_label = (
+                f"{fmt_pct(course.get('weight_completed_pct'), 1)} of "
+                f"{fmt_pct(course.get('total_defined_weight_pct'), 0)} course weight"
+                if unit == "%"
+                else f"{as_float(course.get('weight_completed_pct')) or 0:.1f} of "
+                     f"{as_float(course.get('total_defined_weight_pct')) or 0:.0f} points"
+            )
+            subtitle = (
+                f"Standing {fmt_pct(standing)} ({letter_grade(standing)})  ·  graded {completed_label}  ·  "
+                f"{course.get('graded_item_count', 0)}/{course.get('item_count', 0)} items graded  ·  "
+                f"D2L final {fmt_pct(course.get('d2l_final_percentage'))}{header_suffix}"
+            )
+        fig.text(0.035, 0.915, subtitle, fontsize=9.2, color=DASH_MUTED)
+
+        warnings = (course.get("warnings") or [])[:2]
+        warning_color = DASH_BAD if course.get("invalid") else DASH_WARN
+        for idx, warning in enumerate(warnings):
+            fig.text(0.035, 0.883 - idx * 0.024, "⚠ " + clip_text(warning, 150), fontsize=7.6, color=warning_color)
+
+        gs = fig.add_gridspec(
+            2,
+            2,
+            height_ratios=[0.95, 1.55],
+            width_ratios=[1.25, 1.0],
+            hspace=0.32,
+            wspace=0.16,
+            left=0.09,
+            right=0.965,
+            top=0.84 if not warnings else (0.825 if len(warnings) == 1 else 0.805),
+            bottom=0.06,
+        )
+        ax_cat = fig.add_subplot(gs[0, 0])
+        ax_proj = fig.add_subplot(gs[0, 1])
+        ax_tbl = fig.add_subplot(gs[1, :])
+
+        # --- Category breakdown ---------------------------------------------------------
+        style_panel(ax_cat, "Category Breakdown")
+        ax_cat.axis("off")
+        categories = course.get("category_summary") or []
+        if categories:
+            cat_header = "Cat %" if unit == "%" else "Cat pts"
+            rows = []
+            for cat in categories[:8]:
+                rows.append([
+                    clip_text(cat.get("category"), 20),
+                    fmt_weight(cat.get("category_weight"), unit),
+                    fmt_weight(cat.get("weight_defined"), unit),
+                    fmt_weight(cat.get("weight_graded"), unit),
+                    fmt_pct(cat.get("percentage"), 1),
+                    fmt_weight(cat.get("weight_earned"), unit, 2),
+                ])
+            table = ax_cat.table(
+                cellText=rows,
+                colLabels=["Category", cat_header, "Weight", "Graded", "Avg", "Earned"],
+                colWidths=[0.30, 0.11, 0.13, 0.13, 0.13, 0.20],
+                loc="upper center",
+                cellLoc="left",
+                bbox=[0, 0, 1, 1],
+            )
+            style_table(table, row_height=min(0.2, 0.82 / max(1, len(rows) + 1)))
+            table.auto_set_font_size(False)
+            table.set_fontsize(7.6)
+            for row_idx, cat in enumerate(categories[:8], start=1):
+                table[(row_idx, 4)].set_text_props(color=standing_color(as_float(cat.get("percentage"))), fontweight="bold")
+        else:
+            empty_note(ax_cat, "No category weights reported by D2L.")
+
+        # --- Projections ----------------------------------------------------------------
+        style_panel(ax_proj, "Projection")
+        ax_proj.axis("off")
+        needed = as_float(projection.get("needed_for_target_pct"))
+        target = as_float(projection.get("target_pct"))
+        remaining = as_float(projection.get("remaining_weight"))
+        lines = [
+            ("Current standing", fmt_pct(standing), DASH_TEXT),
+            ("Worst case (0 on rest)", fmt_pct(projection.get("worst_case_pct")), DASH_BAD),
+            ("Expected (planned items as entered)", fmt_pct(projection.get("expected_pct")), DASH_ACCENT),
+            ("Best case (100 on rest)", fmt_pct(projection.get("best_case_pct")), DASH_GOOD),
+            ("Remaining weight", fmt_weight(remaining, unit, 1), DASH_MUTED),
+        ]
+        if course.get("invalid"):
+            needed_text = "suppressed (weights > 100%)"
+            needed_color = DASH_BAD
+        elif needed is None:
+            needed_text = "nothing left" if (remaining or 0) <= 0 else "—"
+            needed_color = DASH_MUTED
+        elif needed <= 0:
+            needed_text = f"already ≥ {fmt_pct(target, 0)}"
+            needed_color = DASH_GOOD
+        elif needed > 100:
+            needed_text = f"{needed:.1f}%  (target {fmt_pct(target, 0)} not reachable)"
+            needed_color = DASH_BAD
+        else:
+            needed_text = f"{needed:.1f}%  to reach {fmt_pct(target, 0)}"
+            needed_color = DASH_GOOD if needed <= 80 else DASH_WARN
+        lines.append(("Needed on remaining", needed_text, needed_color))
+
+        for idx, (label, value, color) in enumerate(lines):
+            y = 0.92 - idx * 0.155
+            ax_proj.text(0.02, y, label, fontsize=8.4, color=DASH_MUTED, transform=ax_proj.transAxes, va="center")
+            ax_proj.text(0.98, y, value, fontsize=9.8, fontweight="bold", color=color,
+                         transform=ax_proj.transAxes, va="center", ha="right")
+        if course.get("manual_entry_count"):
+            ax_proj.text(0.98, 0.02, f"{course['manual_entry_count']} manual entr{'y' if course['manual_entry_count'] == 1 else 'ies'} merged",
+                         ha="right", fontsize=7.4, color=DASH_BONUS, transform=ax_proj.transAxes)
+
+        # --- Item table -----------------------------------------------------------------
+        style_panel(ax_tbl, "Grade Items")
+        ax_tbl.axis("off")
+        if not chunk:
+            empty_note(ax_tbl, "No grade items available or accessible.")
+        else:
+            rows = []
+            for item in chunk:
+                flags = []
+                if item.get("source") == "manual":
+                    flags.append("manual")
+                elif item.get("source") == "manual-override":
+                    flags.append("override")
+                if item.get("planned"):
+                    flags.append("planned")
+                if item.get("is_bonus"):
+                    flags.append("bonus")
+                if item.get("excluded_rollup"):
+                    flags.append("ignored aggregate")
+                if not item.get("counts_toward_final", True):
+                    flags.append("not counted")
+                name = clip_text(item.get("name"), 40) + (f"  [{', '.join(flags)}]" if flags else "")
+                earned = as_float(item.get("points_earned"))
+                possible = as_float(item.get("points_possible"))
+                score = f"{earned:g}/{possible:g}" if earned is not None and possible else "—"
+                weight = as_float(item.get("effective_weight"))
+                contribution = "—"
+                if weight and as_float(item.get("percentage")) is not None:
+                    contribution = f"{(as_float(item.get('percentage')) / 100.0) * weight:.2f}/{weight:.2f}"
+                rows.append([
+                    name,
+                    clip_text(item.get("category"), 16),
+                    score,
+                    fmt_pct(item.get("percentage"), 1),
+                    fmt_weight(weight, unit) if weight else "—",
+                    contribution,
+                ])
+            table = ax_tbl.table(
+                cellText=rows,
+                colLabels=["Item", "Category", "Score", "%", "Weight", "Contribution"],
+                colWidths=[0.40, 0.16, 0.11, 0.09, 0.10, 0.14],
+                loc="upper center",
+                cellLoc="left",
+                bbox=[0, 0, 1, 1],
+            )
+            style_table(table, row_height=min(0.085, 0.92 / max(1, len(rows) + 1)))
+            table.auto_set_font_size(False)
+            table.set_fontsize(7.6)
+            for row_idx, item in enumerate(chunk, start=1):
+                pct = as_float(item.get("percentage"))
+                table[(row_idx, 3)].set_text_props(color=standing_color(pct), fontweight="bold")
+                if item.get("source") in {"manual", "manual-override"}:
+                    table[(row_idx, 0)].set_text_props(color=DASH_BONUS)
+                elif item.get("planned"):
+                    table[(row_idx, 0)].set_text_props(color=DASH_MUTED, fontstyle="italic")
+                if not item.get("counts_toward_final", True):
+                    for col in range(6):
+                        table[(row_idx, col)].set_text_props(color="#64748B")
+
+        figures.append(fig)
+
+    return figures
+
+
+def render_grades_dashboard(
+    courses_grades: list[dict],
+    generated_at: str,
+    out_base: Path,
+    dashboard_format: str = "pdf",
+) -> list[Path]:
+    """Render the overview + per-course detail pages as PDF (default) and/or PNG."""
+    if not HAS_MATPLOTLIB:
+        print("[WARN] matplotlib is not installed; skipping dashboard generation.")
+        return []
+
+    out_base.parent.mkdir(parents=True, exist_ok=True)
+    formats = ["pdf", "png"] if dashboard_format == "both" else [dashboard_format]
+    written: list[Path] = []
+
+    figures = [draw_overview_page(courses_grades, generated_at)]
+    for course in courses_grades:
+        figures.extend(draw_course_pages(course))
+
+    if "pdf" in formats:
+        pdf_path = out_base.with_suffix(".pdf")
+        try:
+            with PdfPages(pdf_path) as pdf:
+                for fig in figures:
+                    pdf.savefig(fig, facecolor=fig.get_facecolor())
+                info = pdf.infodict()
+                info["Title"] = "D2L Grade Intelligence Dashboard"
+                info["Subject"] = f"Snapshot {generated_at}"
+                info["Creator"] = "D2L-Downloader"
+            written.append(pdf_path)
+        except Exception as exc:
+            print(f"[WARN] Could not write {pdf_path}: {exc}")
+
+    if "png" in formats:
+        for idx, fig in enumerate(figures, start=1):
+            png_path = out_base.with_suffix(".png") if idx == 1 else out_base.with_name(f"{out_base.name}_p{idx}.png")
+            fig.savefig(png_path, facecolor=fig.get_facecolor(), dpi=150)
+            written.append(png_path)
+
+    for fig in figures:
+        plt.close(fig)
+
+    return written
 
 
 def render_grades_markdown(courses_grades: list[dict], generated_at: str) -> str:
@@ -661,30 +2153,88 @@ def render_grades_markdown(courses_grades: list[dict], generated_at: str) -> str
         "# D2L Course Grades Intelligence Report",
         f"_Generated: {generated_at}_",
         "",
+        "_Only graded work counts toward standing. Ungraded items are excluded (treated as remaining "
+        "weight, not as zeros); add a manual override with points_earned 0 to count one as a zero. "
+        "Projections use the course weight and the target below. Courses whose weights exceed 100% "
+        "are suppressed._",
+        "",
     ]
 
     for course in courses_grades:
         lines.append(f"## {course['course_name']} (`{course['org_unit_id']}`)")
 
-        standing = course.get("standing_percentage")
-        delta = course.get("standing_delta")
+        standing = as_float(course.get("standing_percentage"))
+        delta = as_float(course.get("standing_delta"))
         final_g = course.get("final_grade") or {}
-        w_comp = course.get("weight_completed_pct")
-        w_rem = course.get("weight_remaining_pct")
-        w_earned = course.get("weighted_points_earned")
+        unit = course.get("weight_unit") or "%"
+        projection = course.get("projection") or {}
+        if course.get("invalid"):
+            lines.append(f"**Result suppressed:** {course.get('invalid_reason')}")
+            lines.append("")
+        w_comp = as_float(course.get("weight_completed_pct"))
+        w_rem = as_float(course.get("weight_remaining_pct"))
+        w_earned = as_float(course.get("weighted_points_earned"))
 
         meta_parts = []
-        if final_g.get("displayed_grade"):
-            meta_parts.append(f"**Displayed Final:** {final_g['displayed_grade']}")
         if standing is not None:
-            d_str = f" ({delta:+.2f}% vs prior)" if delta is not None else ""
-            meta_parts.append(f"**Standing:** {standing:.2f}%{d_str}")
-        if w_comp is not None:
-            earned_str = f"{w_earned:.2f}% earned / " if w_earned is not None else ""
-            meta_parts.append(f"**Course Weight Progress:** {earned_str}{w_comp:.2f}% graded, {w_rem:.2f}% remaining")
+            delta_str = f" ({delta:+.2f}% vs prior)" if delta is not None else ""
+            meta_parts.append(f"**Standing:** {standing:.2f}% ({letter_grade(standing)}){delta_str}")
+        if final_g.get("displayed_grade"):
+            displayed = str(final_g["displayed_grade"])
+            d2l_pct = course.get("d2l_final_percentage")
+            if d2l_pct is not None and f"{d2l_pct:.1f}" not in displayed:
+                meta_parts.append(f"**D2L Final:** {displayed} ({fmt_pct(d2l_pct)})")
+            else:
+                meta_parts.append(f"**D2L Final:** {displayed}")
+        elif course.get("d2l_final_percentage") is not None:
+            meta_parts.append(f"**D2L Final:** {fmt_pct(course.get('d2l_final_percentage'))}")
+        meta_parts.append(f"**Gradebook:** {course.get('weighting_mode')}")
+        if w_comp is not None and (course.get("item_count") or 0) > 0:
+            earned_str = f"{w_earned:.2f}{unit} earned / " if w_earned is not None else ""
+            meta_parts.append(
+                f"**Weight Progress:** {earned_str}{w_comp:.2f}{unit} graded, "
+                f"{w_rem:.2f}{unit} remaining of {as_float(course.get('total_defined_weight_pct')) or 0:.2f}{unit}"
+            )
         if meta_parts:
             lines.append(" | ".join(meta_parts))
+            lines.append("")
+
+        needed = as_float(projection.get("needed_for_target_pct"))
+        if needed is None:
+            needed_str = "—"
+        elif needed <= 0:
+            needed_str = "target already met"
+        elif needed > 100:
+            needed_str = f"{needed:.1f}% (not reachable)"
+        else:
+            needed_str = f"{needed:.1f}%"
+        lines.append(
+            f"**Projection:** worst case {fmt_pct(projection.get('worst_case_pct'))} | "
+            f"expected {fmt_pct(projection.get('expected_pct'))} | best case "
+            f"{fmt_pct(projection.get('best_case_pct'))} | target "
+            f"{fmt_pct(course.get('target_percentage'), 0)} needs {needed_str} on the remaining weight"
+        )
         lines.append("")
+
+        for warning in course.get("warnings") or []:
+            lines.append(f"> ⚠ {warning}")
+        if course.get("warnings"):
+            lines.append("")
+
+        categories = course.get("category_summary") or []
+        if categories:
+            lines.append("| Category | Weight | Graded Weight | Average | Earned |")
+            lines.append("| :--- | :--- | :--- | :--- | :--- |")
+            for cat in categories:
+                cat_weight = as_float(cat.get("category_weight"))
+                lines.append(
+                    f"| {str(cat.get('category')).replace('|', chr(92) + '|')} "
+                    f"| {f'{cat_weight:.1f}%' if cat_weight else '—'} "
+                    f"| {fmt_pct(cat.get('weight_graded'), 1)} "
+                    f"| {fmt_pct(cat.get('percentage'), 2)} "
+                    f"| {fmt_pct(cat.get('weight_earned'), 2)} |"
+                )
+            lines.append("")
 
         items = course.get("items") or []
         if not items:
@@ -692,36 +2242,61 @@ def render_grades_markdown(courses_grades: list[dict], generated_at: str) -> str
             lines.append("")
             continue
 
-        lines.append("| Category | Grade Item | Score | % | Delta | Item Weight | Weighted Score | Displayed |")
-        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        lines.append(
+            f"| Category | Grade Item | Score | % | Delta | Weight | Contribution | Displayed | Notes |"
+        )
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
 
         for item in items:
-            cat = item["category"] or "—"
-            if item["category_weight"] is not None:
-                cat = f"{cat} ({item['category_weight']}%)"
+            cat = item.get("category") or "—"
+            cat_weight = as_float(item.get("category_weight"))
+            if cat_weight is not None:
+                cat = f"{cat} ({cat_weight:.1f}%)"
 
-            name = str(item["name"]).replace("|", "\\|")
+            name = str(item.get("name")).replace("|", "\\|")
+            flags = []
+            if item.get("source") == "manual":
+                flags.append("manual")
+            elif item.get("source") == "manual-override":
+                flags.append("override")
+            if item.get("planned"):
+                flags.append("planned")
+            if item.get("is_bonus"):
+                flags.append("bonus")
+            if item.get("excluded_rollup"):
+                flags.append("ignored aggregate")
+            if not item.get("counts_toward_final", True):
+                flags.append("not counted")
 
-            if item["points_earned"] is not None and item["points_possible"] is not None:
-                score = f"{item['points_earned']} / {item['points_possible']}"
-            elif item["points_possible"] is not None:
-                score = f"— / {item['points_possible']}"
+            earned = as_float(item.get("points_earned"))
+            possible = as_float(item.get("points_possible"))
+            if earned is not None and possible is not None:
+                score = f"{earned:g} / {possible:g}"
+            elif possible is not None:
+                score = f"— / {possible:g}"
             else:
                 score = "—"
 
-            pct = f"{item['percentage']}%" if item["percentage"] is not None else "—"
-            i_delta = item.get("delta_percentage")
+            pct = fmt_pct(item.get("percentage"))
+            i_delta = as_float(item.get("delta_percentage"))
             delta_cell = f"{i_delta:+.2f}%" if i_delta is not None else "—"
-            weight = f"{item['item_weight']}%" if item["item_weight"] is not None else "—"
+            weight = as_float(item.get("effective_weight"))
+            weight_cell = fmt_weight(weight, unit, 2) if weight else "—"
 
-            if item["weighted_earned"] is not None and item["weighted_possible"] is not None:
-                w_score = f"{item['weighted_earned']} / {item['weighted_possible']}"
+            weighted_earned = as_float(item.get("weighted_earned"))
+            weighted_possible = as_float(item.get("weighted_possible"))
+            if weighted_earned is not None and weighted_possible is not None:
+                contribution = f"{weighted_earned:.2f} / {weighted_possible:.2f}"
             else:
-                w_score = "—"
+                contribution = "—"
 
-            disp = str(item["displayed_grade"] or "—").replace("|", "\\|")
+            disp = str(item.get("displayed_grade") or "—").replace("|", "\\|")
+            notes = ", ".join(flags) if flags else "—"
 
-            lines.append(f"| {cat} | {name} | {score} | {pct} | {delta_cell} | {weight} | {w_score} | {disp} |")
+            lines.append(
+                f"| {cat} | {name} | {score} | {pct} | {delta_cell} | {weight_cell} "
+                f"| {contribution} | {disp} | {notes} |"
+            )
 
         lines.append("")
 
@@ -869,6 +2444,13 @@ async def sync_course_file_incremental(
 
 async def main() -> None:
     args = parse_args()
+    home_url = resolve_home_url(args.url)
+    if not home_url:
+        print(
+            "[ERROR] No D2L URL configured. Pass --url, set the D2L_HOME_URL environment variable, or "
+            f"put {{\"home_url\": \"https://<your-lms>/d2l/home\"}} in {SETTINGS_PATH}."
+        )
+        sys.exit(2)
 
     if args.mode:
         sync_mode = args.mode if args.no_prompt or not sys.stdin.isatty() else prompt_sync_mode(args.mode)
@@ -884,10 +2466,18 @@ async def main() -> None:
     sync_state = load_sync_state(sync_state_path)
     file_state = sync_state.setdefault("files", {})
 
+    manual_path = Path(args.manual) if args.manual else MANUAL_GRADES_PATH
+    manual_data: dict = {}
     if sync_grades:
         GRADES_DIR.mkdir(parents=True, exist_ok=True)
         GRADES_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
         GRADES_COURSES_DIR.mkdir(parents=True, exist_ok=True)
+        if args.no_manual:
+            print("[MANUAL] Manual grade entries disabled (--no-manual).")
+        elif manual_path.exists():
+            manual_data = load_manual_grades(manual_path)
+        else:
+            print(f"[MANUAL] No manual entries file at {manual_path}; using D2L grades only.")
 
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
@@ -895,7 +2485,7 @@ async def main() -> None:
             headless=args.headless,
         )
         page = context.pages[0] if context.pages else await context.new_page()
-        await page.goto(D2L_HOME_URL, wait_until="domcontentloaded")
+        await page.goto(home_url, wait_until="domcontentloaded")
 
         if not args.no_prompt and not args.headless:
             print("Complete SSO/MFA login in the browser window if prompted, then press ENTER here...")
@@ -903,24 +2493,40 @@ async def main() -> None:
         else:
             await asyncio.sleep(2)
 
-        origin = page.url.split("/d2l/")[0].rstrip("/")
-        if not origin or not origin.startswith("http"):
-            origin = D2L_HOME_URL.split("/d2l/")[0].rstrip("/")
+        origin = home_url.split("/d2l/")[0].rstrip("/")
+        page_origin = page.url.split("/d2l/")[0].rstrip("/")
+        if not origin.startswith("http"):
+            origin = page_origin
+        if "/d2l/" not in page.url:
+            print(
+                "[WARN] The browser does not appear to be on a D2L page. If SSO/MFA is still open, finish "
+                "the login in the window and re-run (or use the interactive prompt instead of --headless)."
+            )
         api = context.request
 
         enroll_resp = await api.get(
             f"{origin}/d2l/api/lp/{LP_API_VERSION}/enrollments/myenrollments/?orgUnitTypeId=3&isActive=true"
         )
         if not enroll_resp.ok:
-            raise RuntimeError(f"Enrollment lookup failed with status {enroll_resp.status}. Verify D2L_HOME_URL or login session.")
+            raise RuntimeError(
+                f"Enrollment lookup failed with status {enroll_resp.status}. Verify the D2L URL or login session."
+            )
+        try:
+            enroll_payload = await enroll_resp.json()
+        except Exception:
+            snippet = (await enroll_resp.text())[:160].replace("\n", " ")
+            raise RuntimeError(
+                "Enrollment lookup returned a non-JSON response, which usually means the browser session is not "
+                f"logged in to D2L. Complete SSO/MFA login and re-run. Response starts with: {snippet!r}"
+            )
 
-        courses = (await enroll_resp.json()).get("Items") or []
+        courses = enroll_payload.get("Items") or []
         print(f"Discovered {len(courses)} active courses (mode: {sync_mode}, force: {args.force}).")
 
         total_saved = 0
         total_updated = 0
         total_skipped = 0
-        all_grades = []
+        all_grades: list[dict] = []
 
         for item in courses:
             org_unit = item.get("OrgUnit") or {}
@@ -935,11 +2541,7 @@ async def main() -> None:
             if sync_grades:
                 course_grades = await fetch_course_grades(api, origin, org_id, course_name)
                 all_grades.append(course_grades)
-                per_course_json = GRADES_COURSES_DIR / f"{org_id}_{course_name}.json"
-                per_course_csv = GRADES_COURSES_DIR / f"{org_id}_{course_name}.csv"
-                per_course_json.write_text(json.dumps(course_grades, indent=2), encoding="utf-8")
-                export_grades_csv([course_grades], per_course_csv)
-                print(f"[GRADES] {course_name}: {len(course_grades['items'])} items -> {per_course_json.name} & .csv")
+                print(f"[GRADES] {course_name}: {len(course_grades['items'])} items fetched.")
 
             if sync_docs:
                 toc_resp = await api.get(f"{origin}/d2l/api/le/{LE_API_VERSION}/{org_id}/content/toc")
@@ -992,11 +2594,33 @@ async def main() -> None:
             print(f"Content Files -> New: {total_saved}, Updated: {total_updated}, Unchanged/Skipped: {total_skipped}")
 
         if sync_grades:
+            if not args.no_manual:
+                example_path = GRADES_DIR / "manual_grades.example.json"
+                write_manual_grades_template(all_grades, example_path)
+                created, changed = ensure_manual_grades_file(all_grades, manual_path)
+                if created:
+                    print(
+                        f"[MANUAL] Created {manual_path} with {len(all_grades)} course block(s). "
+                        f"Set 'target_percentage' and copy blocks from '_templates' into 'items'."
+                    )
+                elif changed:
+                    print(
+                        f"[MANUAL] Updated {manual_path} with current course/category data "
+                        f"(your targets and entries were kept)."
+                    )
+
+            apply_manual_grades(all_grades, manual_data, args.target)
             prev_snapshot = load_previous_snapshot()
             enriched_grades = enrich_grade_intelligence(all_grades, prev_snapshot)
 
+            for course in enriched_grades:
+                for warning in course.get("warnings") or []:
+                    print(f"[CHECK] {course['course_name']}: {warning}")
+
             snapshot_payload = {
                 "generated_at": timestamp_human,
+                "grade_formula_version": GRADE_FORMULA_VERSION,
+                "target_percentage": args.target,
                 "courses": enriched_grades,
             }
 
@@ -1004,7 +2628,6 @@ async def main() -> None:
             master_csv_path = GRADES_DIR / "all_grades.csv"
             master_md_path = GRADES_DIR / "all_grades.md"
             history_json_path = GRADES_HISTORY_DIR / f"{timestamp_slug}_grades.json"
-            dashboard_png_path = GRADES_DIR / "dashboard.png"
 
             serialized = json.dumps(snapshot_payload, indent=2)
             master_json_path.write_text(serialized, encoding="utf-8")
@@ -1014,17 +2637,34 @@ async def main() -> None:
                 render_grades_markdown(enriched_grades, timestamp_human),
                 encoding="utf-8",
             )
-            render_grades_dashboard_png(enriched_grades, timestamp_human, dashboard_png_path)
+
+            for course in enriched_grades:
+                per_course_json = GRADES_COURSES_DIR / f"{course['org_unit_id']}_{course['course_name']}.json"
+                per_course_csv = GRADES_COURSES_DIR / f"{course['org_unit_id']}_{course['course_name']}.csv"
+                per_course_json.write_text(json.dumps(course, indent=2), encoding="utf-8")
+                export_grades_csv([course], per_course_csv)
+
+            dashboard_paths = render_grades_dashboard(
+                enriched_grades,
+                timestamp_human,
+                GRADES_DIR / "dashboard",
+                args.dashboard_format,
+            )
 
             print("Grades vault outputs:")
-            print(f"  - {master_json_path}")
-            print(f"  - {master_csv_path}")
-            print(f"  - {master_md_path}")
-            print(f"  - {history_json_path}")
-            print(f"  - {dashboard_png_path}")
+            for path in (master_json_path, master_csv_path, master_md_path, history_json_path, *dashboard_paths):
+                print(f"  - {path}")
+            if not dashboard_paths:
+                print("  - (dashboard skipped: matplotlib unavailable)")
 
         await context.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+    except RuntimeError as exc:
+        print(f"[ERROR] {exc}")
+        sys.exit(1)
