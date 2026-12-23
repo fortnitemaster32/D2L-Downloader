@@ -1,14 +1,13 @@
 # D2L-Downloader
 
-Sync course files, module structure, and grades from active D2L (Brightspace) courses into a local
-vault: JSON, CSV, Markdown, a multi-page PDF dashboard, and a snapshot history for deltas.
+Sync files, module structure, and grades (CSV, Markdown, JSON, and PNG dashboard) from active D2L
+courses into a local vault.
 
 ### Setup
 ```bash
 pip install playwright matplotlib
 playwright install chromium
 ```
-The optional desktop GUI needs PySide6: `pip install PySide6`.
 
 Point it at your LMS in one of these ways (first match wins):
 1. `python Main.py --url https://your-lms/d2l/home`
@@ -26,165 +25,60 @@ URLs don't get committed.
 python Main.py                      # prompt for scope (both / grades / docs)
 python Main.py --mode grades        # grades + dashboard only
 python Main.py --mode docs --force  # re-download every course file
-python Main.py --mode grades --dashboard-format both   # PDF + PNG
-python Main.py --mode grades --target 85               # what-if target grade
-python Main.py --mode grades --manual my_entries.json  # custom manual entries file
-python Dashboard.py                 # desktop dashboard + manual grade editor
+python Main.py --mode both --headless --no-prompt   # reuse saved session, no prompts
 ```
-Log in to the browser window if prompted, then press `ENTER` in the terminal. Add `--headless
---no-prompt` to reuse a saved `d2l_profile` session without prompts.
+Log in to the browser window if prompted, then press `ENTER` in the terminal.
 
-### GUI dashboard
-`python Dashboard.py` opens a small PySide6 window on top of the same data:
-
-- Course list (standing + letter), a summary with graded/remaining weight, the course's
-  A+ minimum (used as the target), "needed on remaining", worst/expected/best projections and
-  D2L's own final value.
-- A per-course item table and a **Manual grades** tab to add manual items, add overrides
-  (`points_earned: 0` counts a missing submission as zero), delete entries, and change the
-  course's A+ minimum.
-- Select an item and press **Exclude / include selected** to drop it from the standing (handy
-  for drop-lowest rules). Excluded items stay listed (greyed, `Counts: no`), their category
-  renormalises over the remaining items, and toggling the exclusion back restores the number
-  immediately without a sync.
-- **Sync grades** runs `Main.py --mode grades --headless --no-prompt` in the background and
-  reloads when it finishes. If the login expired, run `python Main.py` once in a terminal first.
-
-Manual edits save to `manual_grades.json` immediately and are recalculated in memory from the
-last snapshot. A broken hand-edited JSON file (trailing commas, `"Name": {...}` entries inside
-`items`) is repaired automatically with a `manual_grades.broken-*.json` backup. Removing an
-override restores the original D2L score only after the next sync, since snapshots keep no
-pre-override values.
+### Tests
+```bash
+python3 -m unittest discover -s tests -v
+```
+Tests use mocked D2L responses and temporary folders (no login or network needed).
 
 ### Outputs (`d2l_downloads/`, gitignored)
+Courses and per-course grade exports are grouped by semester:
 ```
+Fall 2026/
+  <course name>/
+    <module folders>/...           # downloaded files, incrementally synced
+    _governance/content_manifest.json/.md
+Winter 2027/
+  ...
 grades/
-  all_grades.json / .csv / .md     # merged D2L + manual data, with deltas vs. last snapshot
-  dashboard.pdf                    # page 1: overview; then one page per course (vector, crisp)
-  dashboard.png, dashboard_pN.png   # only with --dashboard-format png|both (pN = course pages)
-  courses/<id>_<name>.json/.csv    # per-course exports
+  all_grades.json / .csv / .md     # current active courses, with deltas vs. last snapshot
+  dashboard.png                    # grade intelligence dashboard
+  courses/<semester>/<id>_<name>.json/.csv
   history/<timestamp>_grades.json  # one snapshot per run, used to compute deltas
-  manual_grades.example.json       # schema example, written on first run
-  manual_grades.json               # your manual entries (you create this)
-<course name>/
-  <module folders>/...             # downloaded files, incrementally synced
-  _governance/content_manifest.json/.md
 ```
+Semester folders come from course names/codes such as `2026_FA_...`, `2027_WI_...`,
+`Fall 2026`, or `Winter 2027` (with org-unit start/end dates as a fallback). Anything
+unrecognised goes under `Other/`. Existing flat folders and grade exports are automatically
+moved into their semester subfolder on the next run.
 
-### How grades are calculated
-- **Ungraded work is excluded, not treated as zero.** Only items that actually have a released
-  score contribute to the current standing. Ungraded items (including the implicit zeros D2L uses
-  inside category averages) are counted as *remaining weight* instead. To make a missing item count
-  as a zero, override it manually with `"points_earned": 0` (or add a manual item worth 0).
-- **Weighted gradebooks**: category weights are percentages of the course. An item's `Weight` is
-  *relative within its category* (D2L normalises it), so item shares are renormalised to the
-  category weight. Uncategorised items use their `Weight` as the course percentage.
-- Because only graded items count, a category that is half finished shows partial "graded weight"
-  (for example 8 of 9 prelabs = 8.89 of 10%), and the unfinished part appears as remaining weight.
-- **Points gradebooks**: contribution is max points, standing = earned / possible, ungraded items
-  count as remaining.
-- **Rollup guard**: aggregate/formula items such as "Subtotal Before Final" (weight equal to the
-  sum of the other weights) are detected, ignored and flagged in the output so they cannot double
-  the course total.
-- **Safety valve**: if a weighted course's defined weights still exceed 100% (broken D2L setup,
-  formula items, manual entries), the whole course result is suppressed/nulled with a warning —
-  a wrong number is worse than none. The CSV carries `course_invalid` and
-  `course_invalid_reason`, and the PDF shows a red "result suppressed" banner.
-- Bonus items add to the numerator only; items with `ExcludeFromFinalGradeCalculation` are listed
-  but not counted. Non-numeric item types (text/date/pass-fail/selectbox) are not counted.
-- **Projections**: worst case = 0% on everything remaining, expected = ungraded work scored at
-  your current standing (planned what-if items use their entered percentage), best case = 100% on
-  everything remaining. `needed_for_target_pct` is the score required on the remaining weight to
-  hit the target.
-- D2L's own final grade from `/grades/final/values/myGradeValue` is reported alongside when the
-  endpoint is available; a warning is printed if it disagrees with the computed standing.
-- D2L's raw `WeightedNumerator`/`WeightedDenominator` values are kept in the JSON for reference.
-- Deltas compare against the previous snapshot in `grades/history/`. Snapshots carry a
-  `grade_formula_version`; course deltas are skipped for one run when the formula changed or an
-  old snapshot is present. Delete the history folder to reset them.
-
-### Manual grade entries
-D2L only knows about work that lives in its gradebook. Paper labs, participation marks, or
-off-platform quizzes can be added via `d2l_downloads/grades/manual_grades.json`.
-
-That file is **created automatically on the first grades run** with a compact block for every
-active course, and refreshed on later runs (new courses are appended, your values are kept).
-Each course block contains:
-
-- `target_percentage` – the grade you want, used by the "needed on remaining work" projection.
-  The GUI stores it together with `a_plus_minimum` (where an A+ starts in that course) and
-  always keeps the target equal to that A+ cutoff, since the scale differs per class.
-- `items` – your manual entries (starts empty).
-- `overrides` – corrections/simulated scores for existing items (starts empty).
-- `category_weights` – optional category weight replacement (starts empty).
-- `_example_item` – one copy-paste template. Copy it into `items` and edit the name/weight/points.
-
-Zeroing a missing item is a one-liner: `"overrides": { "PreLab9": { "points_earned": 0 } }`.
-
-`manual_grades.example.json` is regenerated on each run as a read-only reference copy.
-
-```json
-{
-  "default_target_percentage": 80,
-  "courses": {
-    "123456": {
-      "target_percentage": 85,
-      "items": [
-        {
-          "name": "Paper Lab 3",
-          "category": "Labs",
-          "weight": 2.5,
-          "points_earned": 8,
-          "points_possible": 10,
-          "planned": false
-        },
-        {
-          "name": "Final exam what-if",
-          "category": "Final",
-          "weight": 30,
-          "percentage": 88,
-          "planned": true
-        }
-      ],
-      "overrides": {
-        "Lab 2 Report": { "points_earned": 9, "points_possible": 10 }
-      },
-      "category_weights": { "Labs": 25 }
-    }
-  }
-}
-```
-
-- `items` adds work D2L doesn't know about. Use `points_earned`/`points_possible` or `percentage`.
-- `weight` is the item weight in a weighted course (it is carved out of its category's total weight,
-  like any D2L item). In a points course it is ignored (points rule).
-- `planned: true` marks a what-if item: it counts toward remaining weight and projections but not
-  your current standing. Give it a `percentage` to model an expected score.
-- `overrides` fixes/simulates an existing item, keyed by `grade_object_id` or exact item name.
-  Set `"counts_toward_final": false` to exclude it from the standing (drop-lowest style); the
-  GUI writes this plus an informational `_excluded_original` key.
-- `category_weights` replaces a category weight for the course and re-splits the category by points.
-- To count a missing submission as a real zero, add an override such as
-  `"Quiz 4": { "points_earned": 0 }` or a manual item with `percentage: 0`. Otherwise ungraded items
-  are excluded from the standing.
-- Manual entries are flagged `manual`/`override`/`planned` in the CSV, Markdown, JSON and PDF.
-- If a manual item lands in a category that is already fully weighted, a warning tells you to raise
-  `category_weights` or give the item its own `weight`; otherwise it can't be counted.
-
-### Ideas / next steps
-Implemented here: manual + planned what-if items, target-grade "needed on remaining" math,
-category breakdown, multi-page PDF, snapshot deltas, per-course exports.
-
-Possible extensions:
-- More GUI features on top of `Dashboard.py` (trend charts, syllabus import, what-if sandbox).
-- Grade-scale mapping from the course's actual D2L scheme instead of the approximate UNB letters.
-- Drop-lowest rules ("best 8 of 10 labs"), which the Valence gradebook API does not expose.
-- Import a syllabus CSV to seed categories/weights, or export the dashboard into Obsidian notes.
-- Multi-term archive (`grades/terms/`) and a trend line per course across snapshots.
-- Retention cleanup for `grades/history/`, plus a `--dry-run` mode that fetches without writing.
-- WhatsApp/email digest of score changes using `changed_items` from the snapshot delta.
+### New-semester / robustness behavior
+- Courses are discovered dynamically from active D2L enrollments (pagination supported); no course
+  IDs, terms, or names are hardcoded. When Fall courses go inactive and Winter courses become
+  active, new course folders and per-course grade files are created automatically while old ones
+  remain untouched.
+- At semester rollover, an empty or failed run does **not** overwrite existing `all_grades.*` or
+  `dashboard.png` files. It only writes grade outputs when at least one course syncs successfully.
+- Every course and every file download is isolated with error handling, so one broken course,
+  missing TOC, or failed file does not abort the rest of the sync.
+- Enrollment pagination (`Next` links), short retries for transient network/HTTP errors, and
+  unreadable-snapshot fallback keep the sync resilient.
+- Sync state, grade outputs, and governance manifests are written atomically (temp file + replace)
+  so an interrupted run cannot truncate them.
+- Duplicate course names in the same term are disambiguated with the org unit ID.
+- Courses open and close on different dates. Inactive/closed courses disappear from the active
+  enrollment list, but the script **never deletes** their folders, downloaded files, or grade
+  exports. Newly opened courses are added alongside them in their own semester folder.
+- `_sync_state.json` and `grades/history/` are safe to keep across semesters; old entries simply
+  stop matching the new active courses. The master `grades/all_grades.*` files only reflect the
+  courses currently active, while older grades stay in `grades/courses/<semester>/` and
+  `grades/history/`.
 
 ### Notes
-- `.gitignore` excludes `d2l_downloads/`, `d2l_profile/` (browser profile/cookies) and
-  `d2l_settings.local.json`, so synced files, grades and login state never get committed.
+- `.gitignore` excludes `d2l_downloads/`, `d2l_profile/` (browser profile/cookies), and
+  `d2l_settings.local.json`, so synced files, grades, and login state never get committed.
 - `--mode docs` skips the TOC for a course if the content API returns an error; grades still sync.
+- A broken login session produces a clear error instead of a traceback.

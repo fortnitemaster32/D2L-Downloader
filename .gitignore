@@ -1,0 +1,31 @@
+# --- D2L sync output (personal data; never commit) ---
+d2l_downloads/
+d2l_profile/
+d2l_settings.local.json
+
+# --- Browser / Playwright artifacts ---
+.playwright/
+playwright-report/
+test-results/
+blob-report/
+*.har
+*.webm
+*.trace.zip
+user_data*/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Editors / OS ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
