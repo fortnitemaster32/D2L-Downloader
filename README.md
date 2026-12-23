@@ -1,11 +1,11 @@
 # D2L-Downloader
 
-Sync files, module structure, and grades (CSV, Markdown, JSON, and PNG dashboard) from active D2L
-courses into a local vault.
+Sync course files, module structure, and a simple grades CSV from active D2L courses into a local
+vault.
 
 ### Setup
 ```bash
-pip install playwright matplotlib
+pip install playwright
 playwright install chromium
 ```
 
@@ -23,7 +23,7 @@ URLs don't get committed.
 ### Usage
 ```bash
 python Main.py                      # prompt for scope (both / grades / docs)
-python Main.py --mode grades        # grades + dashboard only
+python Main.py --mode grades        # grades CSV only
 python Main.py --mode docs --force  # re-download every course file
 python Main.py --mode both --headless --no-prompt   # reuse saved session, no prompts
 ```
@@ -36,7 +36,7 @@ python3 -m unittest discover -s tests -v
 Tests use mocked D2L responses and temporary folders (no login or network needed).
 
 ### Outputs (`d2l_downloads/`, gitignored)
-Courses and per-course grade exports are grouped by semester:
+Courses are grouped by semester:
 ```
 Fall 2026/
   <course name>/
@@ -45,40 +45,35 @@ Fall 2026/
 Winter 2027/
   ...
 grades/
-  all_grades.json / .csv / .md     # current active courses, with deltas vs. last snapshot
-  dashboard.png                    # grade intelligence dashboard
-  courses/<semester>/<id>_<name>.json/.csv
-  history/<timestamp>_grades.json  # one snapshot per run, used to compute deltas
+  all_grades.csv                   # raw gradebook rows for all known courses
 ```
 Semester folders come from course names/codes such as `2026_FA_...`, `2027_WI_...`,
 `Fall 2026`, or `Winter 2027` (with org-unit start/end dates as a fallback). Anything
-unrecognised goes under `Other/`. Existing flat folders and grade exports are automatically
-moved into their semester subfolder on the next run.
+unrecognised goes under `Other/`. Existing flat folders are automatically moved into their
+semester subfolder on the next run.
+
+The grades CSV is intentionally simple: one row per grade item with course, category, weight,
+points earned/possible, percentage, displayed grade, comments, and course final values. There is
+no dashboard, calculated standing, history folder, or per-course export.
 
 ### New-semester / robustness behavior
 - Courses are discovered dynamically from active D2L enrollments (pagination supported); no course
-  IDs, terms, or names are hardcoded. When Fall courses go inactive and Winter courses become
-  active, new course folders and per-course grade files are created automatically while old ones
-  remain untouched.
-- At semester rollover, an empty or failed run does **not** overwrite existing `all_grades.*` or
-  `dashboard.png` files. It only writes grade outputs when at least one course syncs successfully.
+  IDs, terms, or names are hardcoded. Newly opened courses are added alongside existing ones.
+- Courses open and close on different dates. The script **never deletes** old course folders or
+  downloaded files when a course closes or becomes inaccessible.
+- Closed/inaccessible courses keep their last known rows in `grades/all_grades.csv`. Rows are only
+  replaced for a course when a fresh sync returns grade data for it. If a run fetches nothing, the
+  existing CSV is left unchanged.
 - Every course and every file download is isolated with error handling, so one broken course,
   missing TOC, or failed file does not abort the rest of the sync.
 - Enrollment pagination (`Next` links), short retries for transient network/HTTP errors, and
-  unreadable-snapshot fallback keep the sync resilient.
-- Sync state, grade outputs, and governance manifests are written atomically (temp file + replace)
-  so an interrupted run cannot truncate them.
-- Duplicate course names in the same term are disambiguated with the org unit ID.
-- Courses open and close on different dates. Inactive/closed courses disappear from the active
-  enrollment list, but the script **never deletes** their folders, downloaded files, or grade
-  exports. Newly opened courses are added alongside them in their own semester folder.
-- `_sync_state.json` and `grades/history/` are safe to keep across semesters; old entries simply
-  stop matching the new active courses. The master `grades/all_grades.*` files only reflect the
-  courses currently active, while older grades stay in `grades/courses/<semester>/` and
-  `grades/history/`.
+  atomic file writes keep the sync resilient.
+- Duplicate course names in the same semester are disambiguated with the org unit ID.
+- `_sync_state.json` is safe to keep across semesters; old entries simply stop matching new active
+  courses, and existing files are not re-downloaded.
 
 ### Notes
 - `.gitignore` excludes `d2l_downloads/`, `d2l_profile/` (browser profile/cookies), and
   `d2l_settings.local.json`, so synced files, grades, and login state never get committed.
-- `--mode docs` skips the TOC for a course if the content API returns an error; grades still sync.
+- `--mode docs` skips the TOC for a course if the content API returns an error.
 - A broken login session produces a clear error instead of a traceback.
