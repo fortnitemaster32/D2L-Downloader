@@ -73,7 +73,7 @@ no dashboard, calculated standing, history folder, or per-course export.
   courses, and existing files are not re-downloaded.
 
 ### Notes
-- `.gitignore` excludes `d2l_downloads/`, `d2l_profile/` (browser profile/cookies), and
+- `.gitignore` excludes `d2l_downloads/`, `.d2l_profile/` (browser profile/cookies), and
   `d2l_settings.local.json`, so synced files, grades, and login state never get committed.
 - `--mode docs` skips the TOC for a course if the content API returns an error.
 - A broken login session produces a clear error instead of a traceback.

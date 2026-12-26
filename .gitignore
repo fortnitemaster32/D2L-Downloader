@@ -1,6 +1,7 @@
 # --- D2L sync output (personal data; never commit) ---
 d2l_downloads/
 d2l_profile/
+.d2l_profile/
 d2l_settings.local.json
 
 # --- Browser / Playwright artifacts ---

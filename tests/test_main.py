@@ -424,7 +424,7 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self._saved[attr] = getattr(Main, attr)
         Main.OUTPUT_DIR = self.root / "d2l_downloads"
         Main.GRADES_DIR = Main.OUTPUT_DIR / "grades"
-        Main.PROFILE_DIR = self.root / "d2l_profile"
+        Main.PROFILE_DIR = self.root / ".d2l_profile"
         Main.SETTINGS_PATH = self.root / "d2l_settings.local.json"
 
     def tearDown(self):

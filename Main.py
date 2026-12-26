@@ -21,7 +21,7 @@ D2L_HOME_URL = ""
 SETTINGS_PATH = Path("./d2l_settings.local.json")
 OUTPUT_DIR = Path("./d2l_downloads")
 GRADES_DIR = OUTPUT_DIR / "grades"
-PROFILE_DIR = Path("./d2l_profile")
+PROFILE_DIR = Path("./.d2l_profile")
 LE_API_VERSION = "1.67"
 LP_API_VERSION = "1.43"
 
